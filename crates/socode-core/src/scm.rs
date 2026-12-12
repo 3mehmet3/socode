@@ -353,6 +353,84 @@ pub fn fetch(cwd: &Path) -> Result<(), String> {
     git_checked(&expand_home(cwd), &["fetch", "--prune"]).map_err(with_signing_hint)
 }
 
+/// Fast-forward a local branch to its upstream without checking it out or
+/// touching the working tree, and say how many commits it gained. Up-to-date
+/// and ahead-only branches succeed without moving (0); diverged branches and
+/// branches checked out in another worktree are left untouched and return an
+/// error.
+pub fn update_branch(cwd: &Path, branch: &str) -> Result<usize, String> {
+    let root = expand_home(cwd);
+    if !git_is_work_tree(&root) {
+        return Err("Not a git repository".into());
+    }
+    let branch = branch.trim();
+    if branch.is_empty() || branch.starts_with('-') {
+        return Err("Choose a branch to update".into());
+    }
+    let local_ref = format!("refs/heads/{branch}");
+    let listing = git_run(
+        &root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%09%(upstream:remotename)%09%(upstream:remoteref)%09%(upstream)%09%(objectname)",
+            "--end-of-options",
+            &local_ref,
+        ],
+    )
+    .ok_or_else(|| format!("Could not read upstream for ‘{branch}’"))?;
+    let line = listing
+        .lines()
+        .find(|line| line.split('\t').next() == Some(local_ref.as_str()))
+        .ok_or_else(|| format!("Branch ‘{branch}’ does not exist"))?;
+    let mut fields = line.split('\t');
+    let _refname = fields.next();
+    let remote = fields.next().unwrap_or("").trim();
+    let remote_ref = fields.next().unwrap_or("").trim();
+    let tracking_ref = fields.next().unwrap_or("").trim();
+    let before = fields.next().unwrap_or("").trim();
+    if remote.is_empty() || remote_ref.is_empty() {
+        return Err(format!("‘{branch}’ has no upstream branch to update from"));
+    }
+    let refspec = format!("{remote_ref}:{local_ref}");
+    // Pin Git's message language so `(non-fast-forward)` matches under any locale.
+    let Err(error) = git_checked_with_env(
+        &root,
+        &["fetch", "--no-tags", "--end-of-options", remote, &refspec],
+        &[("LC_ALL", "C")],
+    )
+    .map_err(with_signing_hint) else {
+        let gained = format!("{before}..{local_ref}");
+        return Ok(git_run(&root, &["rev-list", "--count", &gained])
+            .and_then(|count| count.trim().parse().ok())
+            .unwrap_or(0));
+    };
+    if error.contains("(non-fast-forward)") {
+        let compare_ref = if !tracking_ref.is_empty() && git_ref_exists(&root, tracking_ref) {
+            tracking_ref
+        } else {
+            "FETCH_HEAD"
+        };
+        if git_output(
+            &root,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                "--end-of-options",
+                compare_ref,
+                &local_ref,
+            ],
+        )
+        .is_some()
+        {
+            return Ok(0);
+        }
+        return Err(format!(
+            "‘{branch}’ has local commits its upstream does not have; check it out to update it"
+        ));
+    }
+    Err(error)
+}
+
 /// Fast-forward the current branch from its upstream.
 pub fn pull(cwd: &Path) -> Result<(), String> {
     git_checked(&expand_home(cwd), &["pull", "--ff-only"])
@@ -1373,6 +1451,10 @@ fn git_cmd_for_args(args: &[&str]) -> Command {
 }
 
 fn git_checked(root: &Path, args: &[&str]) -> Result<(), String> {
+    git_checked_with_env(root, args, &[])
+}
+
+fn git_checked_with_env(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<(), String> {
     let mut cmd = git_cmd_for_args(args);
     if matches!(
         args.first().copied(),
@@ -1386,7 +1468,8 @@ fn git_checked(root: &Path, args: &[&str]) -> Result<(), String> {
         .arg("-C")
         .arg(root)
         .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0");
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .envs(envs.iter().copied());
     let output = crate::process::output(&mut cmd).map_err(|e| e.to_string())?;
     if output.status.success() {
         return Ok(());
