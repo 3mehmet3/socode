@@ -942,9 +942,22 @@ impl ContentSearcher {
         options: &SearchOptions,
         cancel: &AtomicBool,
     ) -> Result<SearchResult, String> {
+        self.search_streaming(root, options, cancel, &|_| {})
+    }
+
+    /// [`Self::search`], calling `found` with each file's matches while a
+    /// search runs (see [`project::search_project_streaming`]). A result
+    /// that comes from the cache is only returned.
+    pub fn search_streaming(
+        &self,
+        root: &Path,
+        options: &SearchOptions,
+        cancel: &AtomicBool,
+        found: &(dyn Fn(&[SearchMatch]) + Sync),
+    ) -> Result<SearchResult, String> {
         let key = content_key(options);
         if key.query.is_empty() || cancel.load(Ordering::Acquire) {
-            return project::search_project(root, options, cancel);
+            return project::search_project_streaming(root, options, cancel, found);
         }
         {
             let mut cache = lock(&self.cache);
@@ -957,7 +970,7 @@ impl ContentSearcher {
                 return Ok(refined);
             }
         }
-        let result = project::search_project(root, options, cancel)?;
+        let result = project::search_project_streaming(root, options, cancel, found)?;
         if !cancel.load(Ordering::Acquire) {
             lock(&self.cache).put(root, key, result.clone(), self.capacity);
         }
