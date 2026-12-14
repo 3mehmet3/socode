@@ -1,3 +1,20 @@
 {
-   "signedContributors": []
+  "signedContributors": [
+    {
+      "name": "yceomer",
+      "id": 54587821,
+      "comment_id": 7706427171,
+      "created_at": "2026-12-14T16:39:33Z",
+      "repoId": 1486925762,
+      "pullRequestNo": 23
+    },
+    {
+      "name": "yceomer",
+      "id": 54587821,
+      "comment_id": 7706477041,
+      "created_at": "2026-12-14T16:41:14Z",
+      "repoId": 1486925762,
+      "pullRequestNo": 23
+    }
+  ]
 }
