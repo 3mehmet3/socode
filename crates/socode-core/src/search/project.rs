@@ -6,6 +6,7 @@
 use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{sinks::Lossy, BinaryDetection, SearcherBuilder};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{WalkBuilder, WalkState};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -163,19 +164,21 @@ pub fn warm_project(root: &Path, include_ignored: bool, cancel: &AtomicBool) {
         }
         warming.insert(key.clone(), None);
     }
-    walker(root, include_ignored).build_parallel().run(|| {
-        Box::new(move |entry| {
-            if cancel.load(Ordering::Relaxed) {
-                return WalkState::Quit;
-            }
-            if let Ok(entry) = entry {
-                if let Some(metadata) = searched_file(&entry) {
-                    let _ = file_cache::read(entry.path(), &metadata);
+    walker(root, include_ignored, None)
+        .build_parallel()
+        .run(|| {
+            Box::new(move |entry| {
+                if cancel.load(Ordering::Relaxed) {
+                    return WalkState::Quit;
                 }
-            }
-            WalkState::Continue
-        })
-    });
+                if let Ok(entry) = entry {
+                    if let Some(metadata) = searched_file(&entry) {
+                        let _ = file_cache::read(entry.path(), &metadata);
+                    }
+                }
+                WalkState::Continue
+            })
+        });
     let mut warming = WARMING.lock().unwrap_or_else(|p| p.into_inner());
     if cancel.load(Ordering::Relaxed) {
         warming.remove(&key);
@@ -201,9 +204,11 @@ fn enters(dir: &Path, include_ignored: bool) -> bool {
     !(include_ignored && crate::files::skip_walk_dir_name(name))
 }
 
-/// The walk over the files a search reads.
-fn walker(root: &Path, include_ignored: bool) -> WalkBuilder {
+/// The walk over the files a search reads. Folders that `exclude` leaves out
+/// are not entered.
+fn walker(root: &Path, include_ignored: bool, exclude: Option<Gitignore>) -> WalkBuilder {
     let respect = !include_ignored;
+    let top = root.to_path_buf();
     let mut walk = WalkBuilder::new(root);
     walk.hidden(false)
         .git_ignore(respect)
@@ -215,9 +220,17 @@ fn walker(root: &Path, include_ignored: bool) -> WalkBuilder {
         .require_git(false)
         .max_filesize(Some(MAX_FILE_BYTES))
         .filter_entry(move |entry| {
-            !entry.file_type().is_some_and(|kind| kind.is_dir())
-                || entry.depth() == 0
-                || enters(entry.path(), include_ignored)
+            if !entry.file_type().is_some_and(|kind| kind.is_dir()) || entry.depth() == 0 {
+                return true;
+            }
+            let excluded = exclude.as_ref().is_some_and(|exclude| {
+                (entry.path().strip_prefix(&top)).is_ok_and(|relative| {
+                    exclude
+                        .matched_path_or_any_parents(relative, true)
+                        .is_ignore()
+                })
+            });
+            !excluded && enters(entry.path(), include_ignored)
         });
     walk
 }
@@ -244,13 +257,12 @@ fn walk_search(
         .line_terminator(Some(b'\n'))
         .build(query)
         .map_err(|error| error.to_string())?;
-    let include = glob_tokens(&options.include);
-    let exclude = glob_tokens(&options.exclude);
+    let filters = PathFilters::new(&options.include, &options.exclude)?;
 
     let found = Mutex::new(Vec::new());
     let full = AtomicBool::new(false);
-    let (matcher, found, full, include, exclude) = (&matcher, &found, &full, &include, &exclude);
-    walker(root, options.include_ignored)
+    let (matcher, found, full, filters) = (&matcher, &found, &full, &filters);
+    walker(root, options.include_ignored, filters.exclude.clone())
         .build_parallel()
         .run(|| {
             // Binary files never reach the searcher: a NUL byte anywhere
@@ -273,10 +285,10 @@ fn walk_search(
                 let Ok(relative) = path.strip_prefix(root) else {
                     return WalkState::Continue;
                 };
-                let relative = relative.to_string_lossy().replace('\\', "/");
-                if !matches_pathspec(&relative, include, exclude) {
+                if !filters.allow(relative) {
                     return WalkState::Continue;
                 }
+                let relative = relative.to_string_lossy().replace('\\', "/");
                 let Some(file_cache::Contents::Text(text)) = file_cache::read(path, &metadata)
                 else {
                     return WalkState::Continue;
@@ -373,27 +385,57 @@ fn glob_tokens(value: &Option<String>) -> Vec<String> {
         .collect()
 }
 
-fn matches_pathspec(relative: &str, include: &[String], exclude: &[String]) -> bool {
-    if !include.is_empty() && !include.iter().any(|glob| glob_match(glob, relative)) {
-        return false;
-    }
-    !exclude.iter().any(|glob| glob_match(glob, relative))
+/// The "files to include" and "files to exclude" filters of a search. Each
+/// is a comma-separated list of globs read the way a `.gitignore` line (and
+/// ripgrep's `--glob`) is: `*.rs` is any Rust file, `src` everything in a
+/// folder or file of that name, `src/*.rs` only the files right in `src`,
+/// `src/**/*.rs` those at any depth below it. They narrow what the walk
+/// finds and never bring back a file that is ignored.
+struct PathFilters {
+    include: Option<Gitignore>,
+    exclude: Option<Gitignore>,
 }
 
-fn glob_match(glob: &str, path: &str) -> bool {
-    let glob = glob.trim_start_matches("./");
-    if glob.contains('*') || glob.contains('?') {
-        if let Some(prefix) = glob.strip_suffix('*') {
-            let prefix = prefix.trim_end_matches('/');
-            return path == prefix || path.starts_with(&format!("{prefix}/"));
-        }
-        if let Some(suffix) = glob.strip_prefix('*') {
-            let suffix = suffix.trim_start_matches('/');
-            return path.ends_with(suffix) || path.contains(suffix);
-        }
-        return path.contains(glob.trim_matches('*'));
+impl PathFilters {
+    fn new(include: &Option<String>, exclude: &Option<String>) -> Result<Self, String> {
+        Ok(Self {
+            include: glob_set(include)?,
+            exclude: glob_set(exclude)?,
+        })
     }
-    path == glob || path.starts_with(&format!("{glob}/"))
+
+    /// Whether the file at `relative` (to the search's root) is searched.
+    fn allow(&self, relative: &Path) -> bool {
+        let matches = |globs: &Gitignore| {
+            globs
+                .matched_path_or_any_parents(relative, false)
+                .is_ignore()
+        };
+        self.include.as_ref().is_none_or(matches) && !self.exclude.as_ref().is_some_and(matches)
+    }
+}
+
+/// The globs of one filter, or None when it names none.
+fn glob_set(value: &Option<String>) -> Result<Option<Gitignore>, String> {
+    let globs = glob_tokens(value);
+    if globs.is_empty() {
+        return Ok(None);
+    }
+    // The paths matched are relative, so the set needs no root of its own.
+    let mut builder = GitignoreBuilder::new("");
+    for glob in &globs {
+        // `./src` is `src` from the root; a leading `!` or `#` is part of a
+        // name here, not a negation or a comment.
+        let glob = glob.trim_start_matches("./");
+        let line = match glob.chars().next() {
+            Some('!' | '#') => format!("\\{glob}"),
+            _ => glob.to_owned(),
+        };
+        builder
+            .add_line(None, &line)
+            .map_err(|error| error.to_string())?;
+    }
+    builder.build().map(Some).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -519,6 +561,101 @@ mod tests {
             .matches
             .is_empty());
     }
+    #[test]
+    fn include_and_exclude_filters_are_globs_like_gitignore_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "--quiet"]);
+        let write = |relative: &str| {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "zzneedle\n").unwrap();
+        };
+        std::fs::write(root.join(".gitignore"), "ignored.rs\n").unwrap();
+        for file in [
+            "top.rs",
+            "ignored.rs",
+            "src/a.rs",
+            "src/a.rs.bak",
+            "src/deep/b.rs",
+            "src/deep/notes.md",
+            "docs/src/c.rs",
+            "build/out.rs",
+            "!odd.txt",
+        ] {
+            write(file);
+        }
+        let found = |include: Option<&str>, exclude: Option<&str>| {
+            let mut found: Vec<String> = search_project(
+                root,
+                &SearchOptions {
+                    include: include.map(str::to_owned),
+                    exclude: exclude.map(str::to_owned),
+                    ..options("zzneedle")
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+            .matches
+            .into_iter()
+            .map(|m| m.relative)
+            .collect();
+            found.sort();
+            found
+        };
+        let rust = [
+            "build/out.rs",
+            "docs/src/c.rs",
+            "src/a.rs",
+            "src/deep/b.rs",
+            "top.rs",
+        ];
+        // An extension at any depth, and only that extension.
+        assert_eq!(found(Some("*.rs"), None), rust);
+        assert_eq!(found(Some("**/*.rs"), None), rust);
+        // A path with a slash starts at the root; `*` stays in one folder
+        // and `**` crosses them.
+        assert_eq!(found(Some("src/*.rs"), None), ["src/a.rs"]);
+        assert_eq!(
+            found(Some("src/**/*.rs"), None),
+            ["src/a.rs", "src/deep/b.rs"]
+        );
+        assert_eq!(
+            found(Some("./src/deep"), None),
+            found(Some("src/deep/**"), None)
+        );
+        assert_eq!(
+            found(Some("src/deep"), None),
+            ["src/deep/b.rs", "src/deep/notes.md"]
+        );
+        // A bare name is a folder (or file) of that name anywhere.
+        assert_eq!(
+            found(Some("src"), None),
+            [
+                "docs/src/c.rs",
+                "src/a.rs",
+                "src/a.rs.bak",
+                "src/deep/b.rs",
+                "src/deep/notes.md"
+            ]
+        );
+        // Several globs, with spaces around the commas.
+        assert_eq!(
+            found(Some("*.md , top.rs"), None),
+            ["src/deep/notes.md", "top.rs"]
+        );
+        // Excludes take files and whole folders out, also from an include.
+        assert_eq!(
+            found(Some("*.rs"), Some("build/, src/deep")),
+            ["docs/src/c.rs", "src/a.rs", "top.rs"]
+        );
+        assert_eq!(found(None, Some("*.rs, *.bak, *.md")), ["!odd.txt"]);
+        // A leading `!` is part of the name, not a negation.
+        assert_eq!(found(Some("!odd.txt"), None), ["!odd.txt"]);
+        // An include never brings back a file that is ignored.
+        assert!(found(Some("ignored.rs"), None).is_empty());
+    }
+
     #[test]
     fn a_huge_line_is_previewed_as_a_short_window_around_the_match() {
         assert_eq!(clip_preview("short line", 3), "short line");

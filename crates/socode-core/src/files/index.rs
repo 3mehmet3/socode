@@ -549,7 +549,7 @@ pub(crate) fn skip_walk_dir_name(name: &str) -> bool {
     SKIP_DIRS.contains(&name)
 }
 
-/// Git pathspecs leaving those directories out of a `git grep`.
+/// Git pathspecs leaving those directories out of a `git ls-files`.
 fn skipped_dir_excludes() -> Vec<String> {
     SKIP_DIRS
         .iter()

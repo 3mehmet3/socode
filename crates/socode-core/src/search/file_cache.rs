@@ -13,12 +13,17 @@
 //! read again and never searched stale. Files up to [`MAX_CACHED_FILE`] are
 //! kept, compressed, up to [`MAX_CACHE_BYTES`] in all; larger ones are few and
 //! are read each time. A binary file is remembered as binary, without its
-//! bytes.
+//! bytes. When the cache is full, the files no search has read for the
+//! longest make room: those of a project that was closed, or files that were
+//! deleted, go first.
 use std::{
     collections::HashMap,
     fs::Metadata,
     path::{Path, PathBuf},
-    sync::{LazyLock, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        LazyLock, RwLock,
+    },
     time::SystemTime,
 };
 
@@ -26,6 +31,11 @@ use std::{
 const MAX_CACHED_FILE: u64 = 1024 * 1024;
 /// The most compressed bytes kept for all projects together.
 const MAX_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// What a full cache is brought down to, so that it does not look for room
+/// again on every file that follows.
+const ROOM_AFTER_FULL: usize = MAX_CACHE_BYTES / 8 * 7;
+/// What an entry costs besides its bytes: its path and its place in the map.
+const ENTRY_OVERHEAD: usize = 160;
 /// zstd's fastest level: text still shrinks to a fifth or so.
 const LEVEL: i32 = 1;
 
@@ -45,14 +55,17 @@ struct Entry {
     len: u64,
     modified: Option<SystemTime>,
     stored: Stored,
+    /// When a search last read it, as a count of reads ([`Cache::clock`]).
+    used: AtomicU64,
 }
 
 impl Entry {
     fn cost(&self) -> usize {
-        match &self.stored {
-            Stored::Binary => 0,
-            Stored::Text { packed, .. } => packed.len(),
-        }
+        ENTRY_OVERHEAD
+            + match &self.stored {
+                Stored::Binary => 0,
+                Stored::Text { packed, .. } => packed.len(),
+            }
     }
 }
 
@@ -60,6 +73,54 @@ impl Entry {
 struct Cache {
     entries: HashMap<PathBuf, Entry>,
     bytes: usize,
+    /// Counts the reads, to tell which entries were used last.
+    clock: AtomicU64,
+}
+
+impl Cache {
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The entry of `path` when the file is still the one it was read from,
+    /// marked as used now.
+    fn fresh(&self, path: &Path, len: u64, modified: Option<SystemTime>) -> Option<&Entry> {
+        let entry = self.entries.get(path)?;
+        if entry.len != len || entry.modified != modified {
+            return None;
+        }
+        entry.used.store(self.tick(), Ordering::Relaxed);
+        Some(entry)
+    }
+
+    /// Keeps `entry`, within `budget` bytes for all entries and `room` after
+    /// making room: the entries read longest ago are dropped first.
+    fn keep(&mut self, path: &Path, entry: Entry, budget: usize, room: usize) {
+        if let Some(old) = self.entries.remove(path) {
+            self.bytes -= old.cost();
+        }
+        let cost = entry.cost();
+        if cost > room {
+            return;
+        }
+        if self.bytes + cost > budget {
+            let mut by_use: Vec<(u64, PathBuf)> = (self.entries.iter())
+                .map(|(path, entry)| (entry.used.load(Ordering::Relaxed), path.clone()))
+                .collect();
+            by_use.sort_unstable();
+            for (_, stale) in by_use {
+                if self.bytes + cost <= room {
+                    break;
+                }
+                if let Some(dropped) = self.entries.remove(&stale) {
+                    self.bytes -= dropped.cost();
+                }
+            }
+        }
+        entry.used.store(self.tick(), Ordering::Relaxed);
+        self.bytes += cost;
+        self.entries.insert(path.to_path_buf(), entry);
+    }
 }
 
 static CACHE: LazyLock<RwLock<Cache>> = LazyLock::new(Default::default);
@@ -72,14 +133,12 @@ pub(crate) fn read(path: &Path, metadata: &Metadata) -> Option<Contents> {
     let modified = metadata.modified().ok();
     {
         let cache = CACHE.read().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = cache.entries.get(path) {
-            if entry.len == len && entry.modified == modified {
-                match &entry.stored {
-                    Stored::Binary => return Some(Contents::Binary),
-                    Stored::Text { packed, len } => {
-                        if let Ok(text) = zstd::bulk::decompress(packed, *len) {
-                            return Some(Contents::Text(text));
-                        }
+        if let Some(entry) = cache.fresh(path, len, modified) {
+            match &entry.stored {
+                Stored::Binary => return Some(Contents::Binary),
+                Stored::Text { packed, len } => {
+                    if let Ok(text) = zstd::bulk::decompress(packed, *len) {
+                        return Some(Contents::Text(text));
                     }
                 }
             }
@@ -99,13 +158,17 @@ pub(crate) fn read(path: &Path, metadata: &Metadata) -> Option<Contents> {
                 })
         };
         if let Some(stored) = stored {
-            keep(
+            let entry = Entry {
+                len,
+                modified,
+                stored,
+                used: AtomicU64::new(0),
+            };
+            CACHE.write().unwrap_or_else(|p| p.into_inner()).keep(
                 path,
-                Entry {
-                    len,
-                    modified,
-                    stored,
-                },
+                entry,
+                MAX_CACHE_BYTES,
+                ROOM_AFTER_FULL,
             );
         }
     }
@@ -114,21 +177,6 @@ pub(crate) fn read(path: &Path, metadata: &Metadata) -> Option<Contents> {
     } else {
         Contents::Text(bytes)
     })
-}
-
-fn keep(path: &Path, entry: Entry) {
-    let mut cache = CACHE.write().unwrap_or_else(|p| p.into_inner());
-    let old = cache.entries.get(path).map_or(0, Entry::cost);
-    let bytes = cache.bytes - old + entry.cost();
-    if bytes > MAX_CACHE_BYTES {
-        // Full: the file is read from disk each time, like a large one.
-        if let Some(stale) = cache.entries.remove(path) {
-            cache.bytes -= stale.cost();
-        }
-        return;
-    }
-    cache.bytes = bytes;
-    cache.entries.insert(path.to_path_buf(), entry);
 }
 
 #[cfg(test)]
@@ -169,6 +217,54 @@ mod tests {
             text(read(&path, &meta)).as_deref(),
             Some("second, longer version\n")
         );
+    }
+
+    #[test]
+    fn a_full_cache_drops_the_files_read_longest_ago() {
+        let text = |bytes: usize| Entry {
+            len: bytes as u64,
+            modified: None,
+            stored: Stored::Text {
+                packed: vec![0; bytes].into_boxed_slice(),
+                len: bytes,
+            },
+            used: AtomicU64::new(0),
+        };
+        let each = text(1000).cost();
+        // Room for four entries; three are left after making room.
+        let (budget, room) = (each * 4, each * 3);
+        let mut cache = Cache::default();
+        let path = |name: &str| PathBuf::from(format!("/project/{name}"));
+        for name in ["a", "b", "c", "d"] {
+            cache.keep(&path(name), text(1000), budget, room);
+        }
+        assert_eq!((cache.entries.len(), cache.bytes), (4, each * 4));
+        // A search reads `a` and `c` again; `b` and `d` were read longest ago.
+        assert!(cache.fresh(&path("a"), 1000, None).is_some());
+        assert!(cache.fresh(&path("c"), 1000, None).is_some());
+        // A changed file is not served, and that is no use of it.
+        assert!(cache.fresh(&path("b"), 1001, None).is_none());
+        cache.keep(&path("e"), text(1000), budget, room);
+        let mut kept: Vec<_> = cache.entries.keys().cloned().collect();
+        kept.sort();
+        assert_eq!(kept, [path("a"), path("c"), path("e")]);
+        assert_eq!(cache.bytes, each * 3);
+        // Keeping a file again replaces its entry instead of counting twice.
+        cache.keep(&path("a"), text(10), budget, room);
+        assert_eq!(cache.entries.len(), 3);
+        assert_eq!(cache.bytes, each * 2 + text(10).cost());
+        // A binary file costs its entry too, so they cannot pile up for ever.
+        let binary = Entry {
+            len: 9,
+            modified: None,
+            stored: Stored::Binary,
+            used: AtomicU64::new(0),
+        };
+        assert_eq!(binary.cost(), ENTRY_OVERHEAD);
+        // What could never fit is not kept, and takes nothing out.
+        cache.keep(&path("huge"), text(room), budget, room);
+        assert!(!cache.entries.contains_key(&path("huge")));
+        assert_eq!(cache.entries.len(), 3);
     }
 
     #[test]
