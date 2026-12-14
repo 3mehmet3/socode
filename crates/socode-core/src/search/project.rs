@@ -128,6 +128,18 @@ pub fn search_project_streaming(
     cancel: &AtomicBool,
     found: &(dyn Fn(&[SearchMatch]) + Sync),
 ) -> Result<SearchResult, String> {
+    search_with(root, options, cancel, found, 0)
+}
+
+/// A search of one project on `threads` threads (0: as many as the walk
+/// chooses for a search that runs alone).
+fn search_with(
+    root: &Path,
+    options: &SearchOptions,
+    cancel: &AtomicBool,
+    found: &(dyn Fn(&[SearchMatch]) + Sync),
+    threads: usize,
+) -> Result<SearchResult, String> {
     let expanded = crate::scm::expand_home(root);
     let root = expanded.as_path();
     let query = options.query.trim();
@@ -139,7 +151,69 @@ pub fn search_project_streaming(
         });
     }
 
-    walk_search(root, options, query, cancel, found)
+    walk_search(root, options, query, cancel, found, threads)
+}
+
+/// The most threads searches use together: what a single walk chooses for
+/// itself, the cores up to twelve.
+fn search_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |cores| cores.get())
+        .min(12)
+}
+
+/// How `projects` searches share `threads` threads: how many of them run at
+/// once, and the threads each of those gets. Together they never use more
+/// than `threads`, however many projects there are.
+fn share_threads(projects: usize, threads: usize) -> (usize, usize) {
+    let threads = threads.max(1);
+    let at_once = projects.clamp(1, threads);
+    (at_once, threads / at_once)
+}
+
+/// Searches several projects, each the folder its options name as `cwd`,
+/// and gives their results in the same order. They run side by side and
+/// share the threads one search would use: a few projects split them, and
+/// more projects than threads wait their turn on one thread each, so many
+/// open projects do not start many times the threads the machine has.
+pub fn search_projects(
+    searches: &[SearchOptions],
+    cancel: &AtomicBool,
+) -> Vec<Result<SearchResult, String>> {
+    let (at_once, threads) = share_threads(searches.len(), search_threads());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<Mutex<Option<Result<SearchResult, String>>>> =
+        searches.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        let (next, results) = (&next, &results);
+        let workers: Vec<_> = (0..at_once.min(searches.len()))
+            .map(|_| {
+                scope.spawn(move || loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(options) = searches.get(index) else {
+                        break;
+                    };
+                    let result =
+                        search_with(Path::new(&options.cwd), options, cancel, &|_| {}, threads);
+                    *results[index].lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
+                })
+            })
+            .collect();
+        // A search that panicked leaves its result missing; the others'
+        // results stay.
+        for worker in workers {
+            let _ = worker.join();
+        }
+    });
+    results
+        .into_iter()
+        .map(|result| {
+            result
+                .into_inner()
+                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(|| Err("search failed".into()))
+        })
+        .collect()
 }
 
 /// Reads every file a search of `root` would read into memory, so the first
@@ -249,6 +323,7 @@ fn walk_search(
     query: &str,
     cancel: &AtomicBool,
     report: &(dyn Fn(&[SearchMatch]) + Sync),
+    threads: usize,
 ) -> Result<SearchResult, String> {
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(!options.case_sensitive)
@@ -263,6 +338,7 @@ fn walk_search(
     let full = AtomicBool::new(false);
     let (matcher, found, full, filters) = (&matcher, &found, &full, &filters);
     walker(root, options.include_ignored, filters.exclude.clone())
+        .threads(threads)
         .build_parallel()
         .run(|| {
             // Binary files never reach the searcher: a NUL byte anywhere
@@ -654,6 +730,57 @@ mod tests {
         assert_eq!(found(Some("!odd.txt"), None), ["!odd.txt"]);
         // An include never brings back a file that is ignored.
         assert!(found(Some("ignored.rs"), None).is_empty());
+    }
+
+    #[test]
+    fn several_projects_share_the_threads_of_one_search() {
+        // A few projects split the threads; none is left without one.
+        assert_eq!(share_threads(1, 10), (1, 10));
+        assert_eq!(share_threads(2, 10), (2, 5));
+        assert_eq!(share_threads(3, 10), (3, 3));
+        assert_eq!(share_threads(10, 10), (10, 1));
+        // More projects than threads take turns, one thread each.
+        assert_eq!(share_threads(40, 10), (10, 1));
+        assert_eq!(share_threads(5, 1), (1, 1));
+        assert_eq!(share_threads(0, 10), (1, 10));
+        assert_eq!(share_threads(3, 0), (1, 1));
+        for projects in 1..=64 {
+            for threads in 1..=12 {
+                let (at_once, each) = share_threads(projects, threads);
+                assert!(each >= 1 && at_once * each <= threads);
+            }
+        }
+
+        // More projects than any machine has threads for: each one's result
+        // comes back, in the order asked.
+        let dir = tempfile::tempdir().unwrap();
+        let searches: Vec<SearchOptions> = (0..30)
+            .map(|project| {
+                let root = dir.path().join(format!("project-{project}"));
+                std::fs::create_dir_all(&root).unwrap();
+                for file in 0..=project % 3 {
+                    std::fs::write(root.join(format!("{file}.txt")), "zzneedle\n").unwrap();
+                }
+                SearchOptions {
+                    cwd: root.to_string_lossy().into_owned(),
+                    ..options("zzneedle")
+                }
+            })
+            .collect();
+        let found = search_projects(&searches, &AtomicBool::new(false));
+        assert_eq!(found.len(), 30);
+        for (project, (result, options)) in found.iter().zip(&searches).enumerate() {
+            let matches = &result.as_ref().unwrap().matches;
+            assert_eq!(matches.len(), project % 3 + 1, "project {project}");
+            assert!(matches.iter().all(|m| m.path.starts_with(&options.cwd)));
+        }
+        // One project's mistake is its own result; a missing folder is empty.
+        let mut broken = searches[0].clone();
+        broken.cwd = dir.path().join("gone").to_string_lossy().into_owned();
+        let found = search_projects(&[broken, searches[1].clone()], &AtomicBool::new(false));
+        assert!(found[0].as_ref().unwrap().matches.is_empty());
+        assert_eq!(found[1].as_ref().unwrap().matches.len(), 2);
+        assert!(search_projects(&[], &AtomicBool::new(false)).is_empty());
     }
 
     #[test]

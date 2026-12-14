@@ -401,34 +401,18 @@ impl ProjectSearch {
             let mut by_path = HashMap::new();
             let mut count = 0;
             let mut truncated = false;
-            // Every project at once, so several open projects take as long
-            // as the slowest, not the sum.
+            // The projects side by side, so several take about as long as
+            // the slowest, not the sum; they share one search's threads.
             // Results are merged afterwards, in the projects' order.
-            let searched: Vec<_> = std::thread::scope(|scope| {
-                let flag = &flag;
-                let handles: Vec<_> = roots
-                    .iter()
-                    .map(|root| {
-                        let options = SearchOptions {
-                            cwd: root.clone(),
-                            ..options.clone()
-                        };
-                        scope.spawn(move || {
-                            let result =
-                                project::search_project(std::path::Path::new(root), &options, flag);
-                            (options, result)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| {
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| (options.clone(), Err("search failed".into())))
-                    })
-                    .collect()
-            });
+            let searches: Vec<SearchOptions> = roots
+                .iter()
+                .map(|root| SearchOptions {
+                    cwd: root.clone(),
+                    ..options.clone()
+                })
+                .collect();
+            let searched = project::search_projects(&searches, &flag);
+            let searched = searches.into_iter().zip(searched);
             for (root, (options, result)) in roots.into_iter().zip(searched) {
                 if flag.load(Ordering::Acquire) {
                     break;
