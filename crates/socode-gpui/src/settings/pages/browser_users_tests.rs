@@ -184,11 +184,129 @@ fn a_new_user_takes_a_name_and_the_first_free_color(cx: &mut TestAppContext) {
         [BrowserUserAction::Add {
             name: "Personal".into(),
             tint: BrowseTint::Teal,
+            email: None,
         }]
     );
     window
         .update(visual, |view, _, cx| {
             assert!(view.fields[NEW_NAME].read(cx).content.is_empty());
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_user_takes_an_email_typed_in_its_row_and_an_empty_one_forgets_it(cx: &mut TestAppContext) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let mut browse = BrowseState::default();
+    let work = browse.add_user("Work", BrowseTint::Blue).unwrap();
+    browse.set_user_email(work, "me@work.test").unwrap();
+    let users = browse.users();
+    let (default, work) = (users[0].profile, users[1].profile);
+    let (window, asked) = window(users.clone(), 0, cx);
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    assert!(
+        visual
+            .debug_bounds("browser-user-email-user-profile-2")
+            .is_some()
+    );
+    // Unchanged fields offer no check.
+    assert!(
+        visual
+            .debug_bounds("browser-user-save-email-default")
+            .is_none()
+    );
+    assert!(
+        visual
+            .debug_bounds("browser-user-save-email-user-profile-2")
+            .is_none()
+    );
+    window
+        .update(visual, |view, _, cx| {
+            let field = |profile| view.fields[user_id("browser-user-email", profile)].clone();
+            assert_eq!(field(work).read(cx).content.to_string(), "me@work.test");
+            assert!(field(default).read(cx).content.is_empty());
+            field(default).update(cx, |input, cx| input.set_text(" me@gmail.com ".into(), cx));
+            field(work).update(cx, |input, cx| input.set_text(String::new(), cx));
+        })
+        .unwrap();
+    visual.run_until_parked();
+    // The check saves it trimmed; Enter (`save_browser_user_email`) too,
+    // and an emptied field forgets the email.
+    click(visual, "browser-user-save-email-default");
+    window
+        .update(visual, |view, _, cx| view.save_browser_user_email(work, cx))
+        .unwrap();
+    assert_eq!(
+        *asked.borrow(),
+        [
+            BrowserUserAction::Email(default, "me@gmail.com".into()),
+            BrowserUserAction::Email(work, String::new()),
+        ]
+    );
+    // The shell changed them: the fields follow, and a field typed in
+    // since keeps what it holds.
+    window
+        .update(visual, |view, _, cx| {
+            let mut changed = users.clone();
+            changed[0].email = Some("me@gmail.com".into());
+            changed[1].email = None;
+            view.set_context(
+                SettingsContext {
+                    browser_users: changed.clone(),
+                    ..Default::default()
+                },
+                cx,
+            );
+            let field = |profile| view.fields[user_id("browser-user-email", profile)].clone();
+            assert_eq!(field(default).read(cx).content.to_string(), "me@gmail.com");
+            assert!(field(work).read(cx).content.is_empty());
+            let typed = field(default);
+            typed.update(cx, |input, cx| input.set_text("typing".into(), cx));
+            changed[0].email = Some("other@gmail.com".into());
+            view.set_context(
+                SettingsContext {
+                    browser_users: changed,
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert_eq!(typed.read(cx).content.to_string(), "typing");
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_new_user_can_come_with_an_email(cx: &mut TestAppContext) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let (window, asked) = window(users(), 0, cx);
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    assert!(visual.debug_bounds("browser-user-new-email").is_some());
+    window
+        .update(visual, |view, _, cx| {
+            view.fields[NEW_NAME].update(cx, |input, cx| input.set_text("Personal".into(), cx));
+            view.fields[NEW_EMAIL].update(cx, |input, cx| {
+                input.set_text(" me@outlook.com ".into(), cx)
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    click(visual, "browser-user-add");
+    assert_eq!(
+        *asked.borrow(),
+        [BrowserUserAction::Add {
+            name: "Personal".into(),
+            tint: BrowseTint::Teal,
+            email: Some("me@outlook.com".into()),
+        }]
+    );
+    window
+        .update(visual, |view, _, cx| {
+            assert!(view.fields[NEW_NAME].read(cx).content.is_empty());
+            assert!(view.fields[NEW_EMAIL].read(cx).content.is_empty());
         })
         .unwrap();
 }

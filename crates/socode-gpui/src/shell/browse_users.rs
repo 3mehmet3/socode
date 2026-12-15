@@ -2,11 +2,14 @@
 //! users"): the mode bar's dots, one per user, beside Browser's label, and
 //! the "+" after them that opens the New Browser User form; and the
 //! sidebar of a user other than the one on screen, which the rail draws
-//! while it slides between users. The users themselves are
-//! `BrowseState`'s; the changes go through the shell's `browse_*_user`.
+//! while it slides between users; the user card at the sidebar's foot
+//! (the user on screen, its email and a menu of users) and the form that
+//! edits the email. The users themselves are `BrowseState`'s; the changes
+//! go through the shell's `browse_*_user`.
 use super::*;
 use crate::modes::BrowseTint;
 use gpui::{FocusHandle, Hsla};
+use socode_browser::profiles::UserProfileId;
 
 /// A dot's room on the bar and its mark; the "+"'s room; a row's height.
 const DOT_SLOT: f32 = 9.;
@@ -18,16 +21,40 @@ const ROW_HEIGHT: f32 = 16.;
 /// The form's width and its colour swatches.
 const FORM_WIDTH: f32 = 264.;
 const SWATCH: f32 = 22.;
+/// The user card's height and its avatar.
+const CARD_HEIGHT: f32 = 40.;
+const AVATAR: f32 = 24.;
 
-/// The New Browser User form, while it is open: a name and a colour.
+/// The New Browser User form, while it is open: a name and a colour. Or,
+/// for a user there is, its email alone (`edit`).
 pub(super) struct UserForm {
     pub(super) input: Entity<input::Input>,
     /// The email account the user signs in with; optional.
-    email: Entity<input::Input>,
+    pub(super) email: Entity<input::Input>,
     tint: BrowseTint,
     /// Create was pressed without a name.
     unnamed: bool,
+    /// The user whose email the form edits; `None`: a new user.
+    edit: Option<UserProfileId>,
+    /// What the form opens over: Browser's button on the mode bar, or the
+    /// sidebar's user card.
+    anchor: AnchorSlot,
     _events: Vec<Subscription>,
+}
+
+/// The letter a user's avatar shows: its name's first, in capitals.
+pub(super) fn user_initial(name: &str) -> String {
+    (name.trim().chars().next()).map_or_else(|| "?".into(), |c| c.to_uppercase().collect())
+}
+
+/// The mail an email's sign-in opens ([`crate::modes::sign_in_url`]):
+/// Outlook's domains at Outlook, every other address at Google's.
+pub(super) fn mail_name(email: &str) -> &'static str {
+    if crate::modes::sign_in_url(email).starts_with("https://outlook.") {
+        "Outlook"
+    } else {
+        "Gmail"
+    }
 }
 
 impl Shell {
@@ -168,6 +195,37 @@ impl Shell {
     /// Opens the New Browser User form over Browser's button: a name, a
     /// colour (one no user has yet, when there is one), Create.
     pub(super) fn open_browse_user_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let anchor = self.browse_live.user_anchor.clone();
+        self.open_user_form(None, anchor, window, cx);
+    }
+
+    /// Opens the form for the email of the user at `index`, over the
+    /// sidebar's user card: the address it has, Save (an empty one
+    /// forgets it).
+    pub(super) fn open_browse_user_email_form(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(user) = self.workspace.browse.user(index) else {
+            return;
+        };
+        let anchor = self.browse_live.user_card_anchor.clone();
+        self.open_user_form(Some(user.profile), anchor, window, cx);
+        if let Some(form) = &self.browse_live.user_form {
+            let email = user.email.unwrap_or_default();
+            form.email.update(cx, |input, cx| input.set_text(email, cx));
+        }
+    }
+
+    fn open_user_form(
+        &mut self,
+        edit: Option<UserProfileId>,
+        anchor: AnchorSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_menu(cx);
         let input = cx.new(|cx| {
             let mut input = input::Input::field("Name", "Name", content(0.35), cx);
@@ -175,12 +233,12 @@ impl Shell {
             input
         });
         let email = cx.new(|cx| {
-            let mut input = input::Input::field(
-                "Email",
-                "Email to sign in with (optional)",
-                content(0.35),
-                cx,
-            );
+            let placeholder = if edit.is_some() {
+                "Email to sign in with"
+            } else {
+                "Email to sign in with (optional)"
+            };
+            let mut input = input::Input::field("Email", placeholder, content(0.35), cx);
             input.set_font_size(13.);
             input
         });
@@ -207,12 +265,17 @@ impl Shell {
                 }
             }),
         ];
-        let focus = input.read(cx).focus_handle(cx);
+        let focus = match edit {
+            Some(_) => email.read(cx).focus_handle(cx),
+            None => input.read(cx).focus_handle(cx),
+        };
         self.browse_live.user_form = Some(UserForm {
             input,
             email,
             tint,
             unnamed: false,
+            edit,
+            anchor,
             _events: events,
         });
         window.focus(&focus, cx);
@@ -226,9 +289,15 @@ impl Shell {
         self.browse_live.user_form.is_some()
     }
 
-    /// The form's field, for the child window's keyboard.
+    /// The form's first field, for the child window's keyboard.
     pub(super) fn browse_user_form_focus(&self, cx: &App) -> Option<FocusHandle> {
-        (self.browse_live.user_form.as_ref()).map(|form| form.input.read(cx).focus_handle(cx))
+        let form = self.browse_live.user_form.as_ref()?;
+        let field = if form.edit.is_some() {
+            &form.email
+        } else {
+            &form.input
+        };
+        Some(field.read(cx).focus_handle(cx))
     }
 
     /// Closes the form without a new user; the keyboard goes back to the
@@ -270,6 +339,9 @@ impl Shell {
         let Some(form) = &self.browse_live.user_form else {
             return;
         };
+        if let Some(profile) = form.edit {
+            return self.save_browse_user_email(profile, window, cx);
+        }
         let name = form.input.read(cx).content.trim().to_string();
         let email = form.email.read(cx).content.trim().to_string();
         let tint = form.tint;
@@ -293,11 +365,54 @@ impl Shell {
         }
     }
 
+    /// Save, in the email form: the user takes the address typed (an empty
+    /// one forgets it) and the form closes. A user gone meanwhile only
+    /// closes it.
+    fn save_browse_user_email(
+        &mut self,
+        profile: UserProfileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &self.browse_live.user_form else {
+            return;
+        };
+        let email = form.email.read(cx).content.trim().to_string();
+        let index = (self.workspace.browse.users().into_iter())
+            .find(|user| user.profile == profile)
+            .map(|user| user.index);
+        if let Some(index) = index
+            && let Err(error) = self.browse_set_user_email(index, &email, cx)
+        {
+            log::warn!("Could not change a browser user's email: {error:?}");
+        }
+        self.close_browse_user_form(window, cx);
+    }
+
     /// The form, over Browser's button. In Browser mode it draws in the
     /// child window (§Overlays); elsewhere in the main one, where the
     /// popover covers any page under it.
     pub(super) fn browse_user_form_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let form = self.browse_live.user_form.as_ref()?;
+        // The email form names its user; a user gone meanwhile, none.
+        let editing = form.edit.map(|profile| {
+            (self.workspace.browse.users().into_iter())
+                .find(|user| user.profile == profile)
+                .map(|user| user.name)
+                .unwrap_or_default()
+        });
+        let (title, note, confirm) = match &editing {
+            Some(name) => (
+                SharedString::from(format!("Email for {name}")),
+                "The account this user signs in with. Leave it empty to forget it.",
+                "Save",
+            ),
+            None => (
+                SharedString::from("New Browser User"),
+                "Its own tabs, sign-ins, history and passwords.",
+                "Create",
+            ),
+        };
         let swatches = BrowseTint::ALL.into_iter().enumerate().map(|(ix, tint)| {
             let chosen = tint == form.tint;
             div()
@@ -351,34 +466,36 @@ impl Shell {
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(content(1.))
-                    .child("New Browser User"),
+                    .child(title),
             )
             .child(
                 div()
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .text_color(content(0.55))
-                    .child("Its own tabs, sign-ins, history and passwords."),
+                    .child(note),
             )
-            .child(
-                div()
-                    .debug_selector(|| "browse-user-name".into())
-                    .h(px(30.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(7.))
-                    .bg(content(0.06))
-                    .border_1()
-                    .border_color(if form.unnamed {
-                        crate::modal::danger(0.8)
-                    } else {
-                        outline
-                    })
-                    .text_size(px(13.))
-                    .text_color(content(1.))
-                    .child(form.input.clone()),
-            )
+            .when(editing.is_none(), |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "browse-user-name".into())
+                        .h(px(30.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(7.))
+                        .bg(content(0.06))
+                        .border_1()
+                        .border_color(if form.unnamed {
+                            crate::modal::danger(0.8)
+                        } else {
+                            outline
+                        })
+                        .text_size(px(13.))
+                        .text_color(content(1.))
+                        .child(form.input.clone()),
+                )
+            })
             .child(
                 div()
                     .debug_selector(|| "browse-user-email".into())
@@ -402,7 +519,9 @@ impl Shell {
                         .child("A user needs a name."),
                 )
             })
-            .child(div().flex().justify_between().children(swatches))
+            .when(editing.is_none(), |d| {
+                d.child(div().flex().justify_between().children(swatches))
+            })
             .child(
                 div()
                     .mt(px(4.))
@@ -420,7 +539,7 @@ impl Shell {
                             })),
                     )
                     .child(
-                        crate::modal::primary_button("browse-user-create", "Create")
+                        crate::modal::primary_button("browse-user-create", confirm)
                             .cursor_pointer()
                             .h(px(28.))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -434,7 +553,7 @@ impl Shell {
         Some(
             popover(
                 "browse-user-form-popover",
-                Anchor::Slot(self.browse_live.user_anchor.clone()),
+                Anchor::Slot(form.anchor.clone()),
             )
             .side(Side::Top)
             .align(Align::Start)
@@ -451,6 +570,173 @@ impl Shell {
             .child(card)
             .into_any_element(),
         )
+    }
+
+    // ---- The user card ----
+
+    /// The card at the foot of Browser mode's sidebar, as Chrome's profile
+    /// button: the user's initial on its colour, its name and its email
+    /// ("Add email" without one). A click opens the users' menu over it.
+    /// In a sidebar the rail slides in, the card is that user's.
+    pub(super) fn browse_user_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let browse = &self.workspace.browse;
+        let user = browse.user(browse.active_user())?;
+        let other = self.browse_live.drawing_other_user;
+        let open = !other && self.menu_open(&MenuTarget::BrowseUser);
+        let label = match &user.email {
+            Some(email) => format!("Browser user {}, {email}", user.name),
+            None => format!("Browser user {}", user.name),
+        };
+        let avatar = div()
+            .debug_selector(|| "browse-user-avatar".into())
+            .size(px(AVATAR))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(user.tint.swatch())
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(gpui::white())
+            .child(user_initial(&user.name));
+        let detail = match &user.email {
+            Some(email) => div()
+                .debug_selector(|| "browse-user-card-email".into())
+                .text_color(content(0.5))
+                .child(email.clone()),
+            None => div()
+                .debug_selector(|| "browse-user-card-add-email".into())
+                .text_color(content(0.32))
+                .child("Add email"),
+        };
+        Some(
+            div()
+                .id("browse-user-card")
+                .debug_selector(|| "browse-user-card".into())
+                .role(Role::Button)
+                .aria_label(label)
+                .aria_expanded(open)
+                .relative()
+                .cursor_pointer()
+                .flex_shrink_0()
+                .mt(px(4.))
+                .mb(px(4.))
+                .h(px(CARD_HEIGHT))
+                .px(px(6.))
+                .rounded(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .when(open, |d| d.bg(content(0.08)))
+                .hover(|s| s.bg(content(0.06)))
+                .when(!other, |d| {
+                    d.child(self.browse_live.user_card_anchor.probe())
+                })
+                .child(avatar)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .debug_selector(|| "browse-user-card-name".into())
+                                .truncate()
+                                .text_size(px(12.5))
+                                .line_height(px(16.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(content(0.85))
+                                .child(user.name.clone()),
+                        )
+                        .child(detail.truncate().text_size(px(11.)).line_height(px(14.))),
+                )
+                .child(icon("chevrons-up-down", 12.).text_color(content(0.35)))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.toggle_browse_user_menu(window, cx);
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// Opens the users' menu over the card, or closes it.
+    pub(super) fn toggle_browse_user_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu_open(&MenuTarget::BrowseUser) {
+            return self.close_menu(cx);
+        }
+        let anchor = Anchor::Slot(self.browse_live.user_card_anchor.clone());
+        self.open_menu(MenuTarget::BrowseUser, anchor, window, cx);
+    }
+
+    /// The card's menu: the users, the one on screen checked; its email's
+    /// sign-in and the email itself; a new user and Settings' users.
+    pub(super) fn browse_user_menu(&self) -> (SharedString, Vec<MenuItem>, f32, MenuStyle) {
+        let browse = &self.workspace.browse;
+        let active = browse.active_user();
+        let users = browse.users();
+        let mut items: Vec<MenuItem> = (users.iter())
+            .map(|user| {
+                MenuAction::new(format!("user:{}", user.index), user.name.clone())
+                    .icon("dot")
+                    .icon_color(user.tint.swatch())
+                    .checked(user.index == active)
+                    .into()
+            })
+            .collect();
+        items.push(MenuItem::Separator);
+        let email = (users.get(active)).and_then(|user| user.email.clone());
+        if let Some(email) = &email {
+            items.push(
+                MenuAction::new("sign-in", format!("Sign in to {}", mail_name(email))).into(),
+            );
+        }
+        items.push(
+            MenuAction::new(
+                "email",
+                if email.is_some() {
+                    "Edit Email…"
+                } else {
+                    "Add Email…"
+                },
+            )
+            .into(),
+        );
+        items.push(MenuItem::Separator);
+        items.push(MenuAction::new("new-user", "New Browser User…").into());
+        items.push(MenuAction::new("manage", "Manage Users…").into());
+        // As wide as the card, within reason.
+        let width = (self.browse_rail_width() - 12.).clamp(220., 300.);
+        ("Browser users".into(), items, width, MenuStyle::Native)
+    }
+
+    pub(super) fn run_browse_user_menu(
+        &mut self,
+        action: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.workspace.browse.active_user();
+        match action {
+            "sign-in" => self.browse_open_sign_in(active, window, cx),
+            "email" => self.open_browse_user_email_form(active, window, cx),
+            "new-user" => {
+                let anchor = self.browse_live.user_card_anchor.clone();
+                self.open_user_form(None, anchor, window, cx);
+            }
+            "manage" => {
+                self.open_settings(crate::settings::Section::Browser, window, cx);
+                if let Some(settings) = self.settings.clone() {
+                    settings.update(cx, |view, cx| view.open_browser_users(false, window, cx));
+                }
+            }
+            _ => {
+                if let Some(user) = (action.strip_prefix("user:")).and_then(|ix| ix.parse().ok()) {
+                    self.show_browse_user(user, window, cx);
+                }
+            }
+        }
     }
 
     // ---- Another user's sidebar ----
@@ -501,4 +787,146 @@ fn mix_ink(from: Hsla, to: Hsla, t: f32) -> Hsla {
         a: a.a + (b.a - a.a) * t,
     }
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modes::AppMode;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    fn browse_window(cx: &mut TestAppContext) -> gpui::WindowHandle<Shell> {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (window, _, _) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, window, cx| {
+                shell.workspace.classic_layout = true;
+                shell.set_mode(AppMode::Browser, window, cx);
+                shell.invalidate_chrome(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+    }
+
+    /// The menu's rows as text: separators as "-", a check as "(on)".
+    fn rows(shell: &Shell) -> Vec<String> {
+        let (_, items, _, style) = shell.browse_user_menu();
+        assert_eq!(style, MenuStyle::Native);
+        (items.iter())
+            .filter_map(|item| match item {
+                MenuItem::Action(action) if action.checked => {
+                    Some(format!("{} (on)", action.label))
+                }
+                MenuItem::Action(action) => Some(action.label.to_string()),
+                MenuItem::Separator => Some("-".into()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_users_avatar_and_mail() {
+        assert_eq!(user_initial("work"), "W");
+        assert_eq!(user_initial("  ilo"), "I");
+        assert_eq!(user_initial(""), "?");
+        assert_eq!(mail_name("me@gmail.com"), "Gmail");
+        assert_eq!(mail_name("me@company.test"), "Gmail");
+        assert_eq!(mail_name("me@Outlook.com"), "Outlook");
+    }
+
+    #[gpui::test]
+    fn the_sidebar_card_shows_the_user_and_its_menu_edits_the_email(cx: &mut TestAppContext) {
+        let window = browse_window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        // One user without an email: its name and "Add email", under the tabs.
+        let card = visual
+            .debug_bounds("browse-user-card")
+            .expect("the user card");
+        let tabs = visual.debug_bounds("browse-tabs").expect("the tab list");
+        assert!(card.top() >= tabs.bottom(), "{card:?} under {tabs:?}");
+        assert!(visual.debug_bounds("browse-user-avatar").is_some());
+        assert!(visual.debug_bounds("browse-user-card-add-email").is_some());
+        assert!(visual.debug_bounds("browse-user-card-email").is_none());
+        let first = window
+            .update(visual, |shell, _, _| {
+                let first = shell.workspace.browse.user(0).unwrap().name;
+                assert_eq!(
+                    rows(shell),
+                    [
+                        format!("{first} (on)").as_str(),
+                        "-",
+                        "Add Email…",
+                        "-",
+                        "New Browser User…",
+                        "Manage Users…",
+                    ]
+                );
+                first
+            })
+            .unwrap();
+
+        // A click opens the menu over the card.
+        visual.simulate_click(card.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, window, cx| {
+                assert!(shell.menu_open(&MenuTarget::BrowseUser));
+                // Add Email: the form for the user's email alone.
+                shell.run_browse_user_menu("email", window, cx);
+                assert!(!shell.menu_open(&MenuTarget::BrowseUser));
+                let form = shell.browse_live.user_form.as_ref().unwrap();
+                assert!(form.edit.is_some());
+                let email = form.email.clone();
+                email.update(cx, |input, cx| input.set_text(" me@gmail.com ".into(), cx));
+                shell.create_browse_user(window, cx);
+                assert!(!shell.browse_user_form_open());
+                assert_eq!(shell.workspace.browse.user_count(), 1);
+                let user = shell.workspace.browse.user(0).unwrap();
+                assert_eq!(user.email.as_deref(), Some("me@gmail.com"));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("browse-user-card-email").is_some());
+        assert!(visual.debug_bounds("browse-user-card-add-email").is_none());
+        let form = visual.debug_bounds("browse-user-form");
+        assert!(form.is_none(), "the form closed");
+
+        window
+            .update(visual, |shell, window, cx| {
+                // With an email: its sign-in, and Edit Email.
+                let now = rows(shell);
+                assert_eq!(&now[2..4], ["Sign in to Gmail", "Edit Email…"]);
+                shell.run_browse_user_menu("sign-in", window, cx);
+                let tab = shell.workspace.browse.model.active_tab().unwrap();
+                assert_eq!(tab.url, crate::modes::sign_in_url("me@gmail.com"));
+                // Edit Email starts from the address; emptied, it forgets it.
+                shell.run_browse_user_menu("email", window, cx);
+                let email = shell.browse_live.user_form.as_ref().unwrap().email.clone();
+                assert_eq!(email.read(cx).content.to_string(), "me@gmail.com");
+                email.update(cx, |input, cx| input.set_text(String::new(), cx));
+                shell.create_browse_user(window, cx);
+                assert_eq!(shell.workspace.browse.user(0).unwrap().email, None);
+
+                // A second user: listed, and picked, it comes on screen.
+                let work = shell.browse_add_user("Work", BrowseTint::Blue, cx).unwrap();
+                assert_eq!(
+                    rows(shell)[..2],
+                    [format!("{first} (on)"), "Work".to_string()]
+                );
+                shell.run_browse_user_menu(&format!("user:{work}"), window, cx);
+                assert_eq!(shell.workspace.browse.active_user(), work);
+                assert_eq!(rows(shell)[1], "Work (on)");
+                // New Browser User opens the form for a new user.
+                shell.run_browse_user_menu("new-user", window, cx);
+                let form = shell.browse_live.user_form.as_ref().unwrap();
+                assert!(form.edit.is_none());
+                shell.close_browse_user_form(window, cx);
+                // Manage Users opens Settings at the users.
+                shell.run_browse_user_menu("manage", window, cx);
+                assert!(shell.settings.is_some());
+            })
+            .unwrap();
+    }
 }

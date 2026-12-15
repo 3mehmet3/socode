@@ -285,31 +285,37 @@ impl Shell {
                 .map(|user| user.index)
                 .ok_or(BrowseUserError::Unknown)
         };
-        let done = match action {
-            BrowserUserAction::Add { name, tint } => {
-                self.browse_add_user(&name, tint, cx).map(|_| ())
-            }
-            BrowserUserAction::Rename(profile, name) => {
-                index(self, profile).and_then(|index| self.browse_rename_user(index, &name, cx))
-            }
-            BrowserUserAction::Tint(profile, tint) => {
-                index(self, profile).and_then(|index| self.browse_set_user_tint(index, tint, cx))
-            }
-            BrowserUserAction::Move(profile, to) => {
-                index(self, profile).and_then(|index| self.browse_move_user(index, to, cx))
-            }
-            BrowserUserAction::Show(profile) => match index(self, profile) {
-                Ok(index) => {
-                    self.close_settings(window, cx);
-                    self.set_mode(crate::modes::AppMode::Browser, window, cx);
-                    self.browse_switch_user(index, window, cx)
+        let done =
+            match action {
+                // Settings does not open the sign-in: the user is not on screen.
+                BrowserUserAction::Add { name, tint, email } => self
+                    .browse_add_user(&name, tint, cx)
+                    .and_then(|index| match email {
+                        Some(email) => self.browse_set_user_email(index, &email, cx),
+                        None => Ok(()),
+                    }),
+                BrowserUserAction::Rename(profile, name) => {
+                    index(self, profile).and_then(|index| self.browse_rename_user(index, &name, cx))
                 }
-                Err(error) => Err(error),
-            },
-            BrowserUserAction::Remove(profile) => {
-                return self.confirm_remove_browser_user(profile, window, cx);
-            }
-        };
+                BrowserUserAction::Email(profile, email) => index(self, profile)
+                    .and_then(|index| self.browse_set_user_email(index, &email, cx)),
+                BrowserUserAction::Tint(profile, tint) => index(self, profile)
+                    .and_then(|index| self.browse_set_user_tint(index, tint, cx)),
+                BrowserUserAction::Move(profile, to) => {
+                    index(self, profile).and_then(|index| self.browse_move_user(index, to, cx))
+                }
+                BrowserUserAction::Show(profile) => match index(self, profile) {
+                    Ok(index) => {
+                        self.close_settings(window, cx);
+                        self.set_mode(crate::modes::AppMode::Browser, window, cx);
+                        self.browse_switch_user(index, window, cx)
+                    }
+                    Err(error) => Err(error),
+                },
+                BrowserUserAction::Remove(profile) => {
+                    return self.confirm_remove_browser_user(profile, window, cx);
+                }
+            };
         if let Err(error) = done {
             log::warn!("Settings could not change a browser user: {error:?}");
         }
@@ -540,14 +546,32 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        let add = |name: &str| BrowserUserAction::Add {
+        let add = |name: &str, email: Option<&str>| BrowserUserAction::Add {
             name: name.into(),
             tint: BrowseTint::Blue,
+            email: email.map(Into::into),
         };
-        run(add("Work"), cx);
-        run(add("Home"), cx);
+        run(add("Work", None), cx);
+        run(add("Home", Some("me@home.test")), cx);
         let [first, work, home] = users(cx).try_into().unwrap();
         assert_eq!((work.name.as_str(), work.tint), ("Work", BrowseTint::Blue));
+        // An email comes with the user, and opens nothing: Settings stays.
+        assert_eq!(work.email, None);
+        assert_eq!(home.email.as_deref(), Some("me@home.test"));
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.settings.is_some());
+                assert_eq!(shell.workspace.browse.active_user(), 0);
+            })
+            .unwrap();
+        run(
+            BrowserUserAction::Email(work.profile, " me@work.test ".into()),
+            cx,
+        );
+        run(BrowserUserAction::Email(home.profile, String::new()), cx);
+        let now = users(cx);
+        assert_eq!(now[1].email.as_deref(), Some("me@work.test"));
+        assert_eq!(now[2].email, None);
         run(
             BrowserUserAction::Rename(work.profile, "Clients".into()),
             cx,

@@ -523,14 +523,29 @@ a monogram in the site's colour stands in until one arrives.
 
 Settings → Browser → **Users** (`settings/pages/browser_users.rs`) lists the
 browser users (docs/native/browser-dev.md) in their order. Each row edits
-the name in place (Enter or the check saves it), picks the colour among
+the name and, under it, the email in place (Enter or the check saves
+either; an emptied email is forgotten), picks the colour among
 Browser mode's tints, moves the user up or down, **Show**s it (Settings
 closes and Browser mode comes on screen with that user) and removes it.
 The first user (the default profile's, which project pages share) and the
 last one cannot be removed; removing asks first, saying that the user's
 sign-ins, passwords, history and extension data are deleted from the Mac
-(at the next start). The last row adds a user with a name and a colour (the
-first one no user has, unless chosen).
+(at the next start). The last row adds a user with a name, a colour (the
+first one no user has, unless chosen) and, if typed, an email; Settings
+does not open its sign-in.
+
+**The user card** sits at the foot of Browser mode's sidebar, under the
+media card and over the mode bar's dots, as Arc keeps its profile and
+Spaces at the foot (`Shell::browse_user_card`, `shell/browse_users.rs`):
+the user's initial on its colour, its name and its email, or a muted "Add
+email". Each user's sidebar has its own, so the card slides with the rail
+between users. A click opens a menu over it (in the child window,
+§Overlays): the users, the one on screen checked (picking one shows it) ·
+**Sign in to Gmail** / **Outlook** (the user's mail sign-in with the
+address filled in, when it has an email) · **Add Email…** / **Edit
+Email…** · **New Browser User…** · **Manage Users…** (this group). The
+email and the new user open the rail's form over the card; the email form
+has the address alone, and Save with it empty forgets it.
 
 Settings only asks: it emits `SettingsEvent::BrowserUser` naming the user by
 its profile, and `Shell::run_browser_user_action` (`shell/settings.rs`)

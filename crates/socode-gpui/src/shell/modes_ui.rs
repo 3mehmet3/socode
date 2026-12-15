@@ -575,6 +575,9 @@ impl Shell {
                     .then(|| self.browse_media_card(cx))
                     .flatten(),
             )
+            // Who browses here, at the foot as Arc's profile and Spaces
+            // are, over the mode bar's dots (shell/browse_users.rs).
+            .children(self.browse_user_card(cx))
             .into_any_element()
     }
 

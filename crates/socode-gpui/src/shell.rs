@@ -523,6 +523,8 @@ pub(crate) enum MenuTarget {
     BrowseSidebar,
     /// A folder of Browser mode's pinned tabs.
     BrowseFolder(u64),
+    /// The user card at the foot of Browser mode's sidebar.
+    BrowseUser,
 }
 pub(crate) struct ShellMenu {
     pub(crate) target: MenuTarget,
@@ -5853,6 +5855,10 @@ impl Shell {
                     .when(open.target == MenuTarget::RunningTerminals, |p| {
                         p.side(Side::Top).align(crate::popover::Align::End)
                     })
+                    // Over the sidebar's user card, as wide as it.
+                    .when(open.target == MenuTarget::BrowseUser, |p| {
+                        p.side(Side::Top).align(Align::Start).gap(4.)
+                    })
                     .when(matches!(open.target, MenuTarget::FooterChip(_)), |p| {
                         p.side(Side::Top).align(crate::popover::Align::End)
                     })
@@ -6018,6 +6024,7 @@ impl Shell {
             MenuTarget::BrowseTab(pane) => self.browse_tab_menu(*pane, cx),
             MenuTarget::BrowseSidebar => self.browse_sidebar_menu(),
             MenuTarget::BrowseFolder(id) => self.browse_folder_menu(*id),
+            MenuTarget::BrowseUser => self.browse_user_menu(),
             MenuTarget::Session(id) => (
                 format!("Session actions for {}", title(id)).into(),
                 self.session_menu_items(*id, cx),
@@ -6428,6 +6435,7 @@ impl Shell {
             MenuTarget::BrowseTab(pane) => self.run_browse_tab_menu(pane, action, window, cx),
             MenuTarget::BrowseSidebar => self.run_browse_sidebar_menu(action, window, cx),
             MenuTarget::BrowseFolder(id) => self.run_browse_folder_menu(id, action, window, cx),
+            MenuTarget::BrowseUser => self.run_browse_user_menu(action, window, cx),
             MenuTarget::TerminalDock => {
                 let side = match action {
                     "top" => DockSide::Top,

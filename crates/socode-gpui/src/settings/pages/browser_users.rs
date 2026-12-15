@@ -1,7 +1,7 @@
 //! Settings → Browser → Users (docs/native/modes.md §Browser users): Browser
 //! mode's users, as Chrome's profiles, in their order. Each row names a
-//! user (edited in place), picks its colour, moves it, shows it in Browser
-//! mode and removes it; the row at the end makes one. Settings only asks:
+//! user and its email (edited in place), picks its colour, moves it, shows
+//! it in Browser mode and removes it; the row at the end makes one. Settings only asks:
 //! the shell makes each change (`SettingsEvent::BrowserUser`), asks before
 //! a removal, and hands the users back through the context.
 use crate::{
@@ -21,8 +21,9 @@ use std::{cell::RefCell, collections::HashMap};
 #[path = "browser_users_tests.rs"]
 mod tests;
 
-/// The new user's name field.
+/// The new user's name and email fields.
 pub(in crate::settings) const NEW_NAME: &str = "browser-user-new-name";
+pub(in crate::settings) const NEW_EMAIL: &str = "browser-user-new-email";
 
 /// A change Settings asks of Browser mode's users. A user is named by its
 /// profile, which never changes, so an answer that comes late (a removal
@@ -32,8 +33,12 @@ pub(crate) enum BrowserUserAction {
     Add {
         name: String,
         tint: BrowseTint,
+        /// The account it signs in with, if one was typed.
+        email: Option<String>,
     },
     Rename(UserProfileId, String),
+    /// The user signs in with this email; an empty one forgets it.
+    Email(UserProfileId, String),
     Tint(UserProfileId, BrowseTint),
     /// The user moves to this place in the order.
     Move(UserProfileId, usize),
@@ -198,6 +203,40 @@ impl SettingsView {
             let text = input.read(cx).content.trim().to_owned();
             !text.is_empty() && text != user.name
         };
+        let email = self.browser_user_email_field(user, cx);
+        let email_edited =
+            email.read(cx).content.trim() != user.email.as_deref().unwrap_or_default();
+        let email =
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(field_frame(
+                    format!("browser-user-email-{key}"),
+                    220.,
+                    email,
+                ))
+                .when(email_edited, |d| {
+                    d.child(
+                        icon_action(
+                            SharedString::from(user_id("browser-user-save-email", profile)),
+                            "Save email",
+                            "check",
+                            24.,
+                            13.,
+                            0.5,
+                            false,
+                        )
+                        .debug_selector({
+                            let key = key.clone();
+                            move || format!("browser-user-save-email-{key}")
+                        })
+                        .tooltip(tip("Save email"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.save_browser_user_email(profile, cx)
+                        })),
+                    )
+                });
         let name = div()
             .flex()
             .items_center()
@@ -227,7 +266,13 @@ impl SettingsView {
                         cx.listener(move |this, _, _, cx| this.rename_browser_user(profile, cx)),
                     ),
                 )
-            })
+            });
+        let name = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(name)
+            .child(email)
             .into_any_element();
         let tint = self.select(
             user_id("browser-user-tint", profile),
@@ -351,6 +396,58 @@ impl SettingsView {
         input
     }
 
+    /// The email field of `user`, filled with its email once.
+    fn browser_user_email_field(
+        &mut self,
+        user: &BrowseUser,
+        cx: &mut Context<Self>,
+    ) -> Entity<Input> {
+        let id = user_id("browser-user-email", user.profile);
+        if let Some(input) = self.fields.get(id) {
+            return input.clone();
+        }
+        let input = cx.new(|cx| {
+            let mut input = Input::field("User email", "Email to sign in with", content(0.35), cx);
+            input.set_font_size(12.);
+            input
+        });
+        if let Some(email) = user.email.clone() {
+            input.update(cx, |input, cx| input.set_text(email, cx));
+        }
+        let profile = user.profile;
+        self._subscriptions
+            .push(cx.subscribe(&input, |_, _, _: &input::Changed, cx| cx.notify()));
+        self._subscriptions.push(
+            cx.subscribe(&input, move |this, _, _: &input::Submitted, cx| {
+                this.save_browser_user_email(profile, cx)
+            }),
+        );
+        self.fields.insert(id, input.clone());
+        input
+    }
+
+    /// The user takes the email its field holds; an emptied field forgets
+    /// the email.
+    pub(in crate::settings) fn save_browser_user_email(
+        &mut self,
+        profile: UserProfileId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(user) = (self.ctx.browser_users.iter()).find(|u| u.profile == profile) else {
+            return;
+        };
+        let Some(input) = self.fields.get(user_id("browser-user-email", profile)) else {
+            return;
+        };
+        let email = input.read(cx).content.trim().to_owned();
+        if email != user.email.as_deref().unwrap_or_default() {
+            cx.emit(SettingsEvent::BrowserUser(BrowserUserAction::Email(
+                profile, email,
+            )));
+        }
+        cx.notify();
+    }
+
     /// The user takes the name its field holds; an empty field gets the
     /// name back.
     pub(in crate::settings) fn rename_browser_user(
@@ -380,8 +477,8 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// The users changed: a name field nobody is editing takes its user's
-    /// new name.
+    /// The users changed: a name or email field nobody is editing takes
+    /// its user's new name or email.
     pub(in crate::settings) fn follow_browser_users(
         &mut self,
         next: &SettingsContext,
@@ -392,13 +489,23 @@ impl SettingsView {
             else {
                 continue;
             };
-            let Some(input) = self.fields.get(user_id("browser-user-name", user.profile)) else {
-                continue;
-            };
-            let text = input.read(cx).content.trim().to_owned();
-            if was.name != user.name && (text == was.name || text == user.name) {
-                let name = user.name.clone();
-                input.update(cx, |input, cx| input.set_text(name, cx));
+            if let Some(input) = self.fields.get(user_id("browser-user-name", user.profile)) {
+                let text = input.read(cx).content.trim().to_owned();
+                if was.name != user.name && (text == was.name || text == user.name) {
+                    let name = user.name.clone();
+                    input.update(cx, |input, cx| input.set_text(name, cx));
+                }
+            }
+            if let Some(input) = self.fields.get(user_id("browser-user-email", user.profile)) {
+                let text = input.read(cx).content.trim().to_owned();
+                let (old, new) = (
+                    was.email.as_deref().unwrap_or_default(),
+                    user.email.as_deref().unwrap_or_default(),
+                );
+                if old != new && (text == old || text == new) {
+                    let email = new.to_owned();
+                    input.update(cx, |input, cx| input.set_text(email, cx));
+                }
             }
         }
     }
@@ -422,31 +529,58 @@ impl SettingsView {
         input
     }
 
+    fn browser_user_new_email_field(&mut self, cx: &mut Context<Self>) -> Entity<Input> {
+        if let Some(input) = self.fields.get(NEW_EMAIL) {
+            return input.clone();
+        }
+        let input = cx.new(|cx| {
+            let mut input = Input::field(
+                "New user's email",
+                "Email to sign in with (optional)",
+                content(0.35),
+                cx,
+            );
+            input.set_font_size(12.);
+            input
+        });
+        self._subscriptions
+            .push(cx.subscribe(&input, |this, _, _: &input::Submitted, cx| {
+                this.add_browser_user(cx)
+            }));
+        self.fields.insert(NEW_EMAIL, input.clone());
+        input
+    }
+
     /// The new user's colour: the one chosen, else the first no user has.
     fn browser_user_draft_tint(&self) -> BrowseTint {
         (self.browser_users.tint).unwrap_or_else(|| free_tint(&self.ctx.browser_users))
     }
 
-    /// Asks for a user with the draft's name and colour, at the end of the
-    /// order.
+    /// Asks for a user with the draft's name, colour and email (if one is
+    /// typed), at the end of the order.
     pub(in crate::settings) fn add_browser_user(&mut self, cx: &mut Context<Self>) {
         let input = self.browser_user_new_field(cx);
         let name = input.read(cx).content.trim().to_owned();
         if name.is_empty() {
             return;
         }
+        let email_input = self.browser_user_new_email_field(cx);
+        let email = email_input.read(cx).content.trim().to_owned();
         let tint = self.browser_user_draft_tint();
         cx.emit(SettingsEvent::BrowserUser(BrowserUserAction::Add {
             name,
             tint,
+            email: (!email.is_empty()).then_some(email),
         }));
         self.browser_users.tint = None;
         input.update(cx, |input, cx| input.set_text(String::new(), cx));
+        email_input.update(cx, |input, cx| input.set_text(String::new(), cx));
         cx.notify();
     }
 
     fn browser_user_draft_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let input = self.browser_user_new_field(cx);
+        let email = self.browser_user_new_email_field(cx);
         let empty = input.read(cx).content.trim().is_empty();
         let draft = self.browser_user_draft_tint();
         let tint = self.select(
@@ -472,7 +606,12 @@ impl SettingsView {
         self.row(
             Some("browser-users-new"),
             false,
-            field_frame("browser-user-new-field".into(), 220., input),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(field_frame("browser-user-new-field".into(), 220., input))
+                .child(field_frame("browser-user-new-email".into(), 220., email)),
             Some(
                 "A new user starts with no tabs, sign-ins or passwords. Import from another browser below can bring them in."
                     .into(),

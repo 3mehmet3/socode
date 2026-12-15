@@ -94,6 +94,9 @@ pub(super) struct BrowseLive {
     /// mode bar, which it opens over (`shell/browse_users.rs`).
     pub(super) user_form: Option<super::browse_users::UserForm>,
     pub(super) user_anchor: AnchorSlot,
+    /// The user card at the sidebar's foot, which its menu and the email
+    /// form open over.
+    pub(super) user_card_anchor: AnchorSlot,
 }
 
 /// Where things were drawn last, written by their elements while painting.
