@@ -474,9 +474,16 @@ keeps `Workspace::prune_browser_panes` and the restore from dropping them.
 They browse with the shared default profile, keep their own history
 (`monocode://browse`), and agents' browser tools do not see them.
 
-Tab icons are fetched once per run by the address Chromium reports
-(`socode_core::browser::favicon`, `favicons.rs`) and saved with the pane;
-a monogram in the site's colour stands in until one arrives.
+Tab icons go by the first address Chromium reports, which is saved with
+the pane (`socode_core::browser::favicon`, `favicons.rs`). Every address
+the page names and the site's `/apple-touch-icon.png` are candidates: those
+whose names say 32 pixels or more first, then SVGs, then the rest; the
+first at least 32 pixels wide wins, else the biggest. Each is fetched once
+per run without cookies (no third-party icon service), an ICO gives its
+biggest frame, and the icon is drawn off the main thread at exactly twice
+the points it is shown at (Lanczos3 down, a whole factor up pixel for
+pixel, SVGs rendered at that size). A monogram in the site's colour stands
+in until one arrives.
 
 ### Media and Picture-in-Picture
 

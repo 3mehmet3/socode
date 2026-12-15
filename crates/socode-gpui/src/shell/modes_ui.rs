@@ -1708,7 +1708,8 @@ impl Shell {
                 .text_color(content(0.4))
                 .into_any_element();
         }
-        if let Some(image) = (tab.favicon.as_deref()).and_then(|url| crate::favicons::icon(url, cx))
+        if let Some(image) =
+            (tab.favicon.as_deref()).and_then(|url| crate::favicons::icon(url, side, cx))
         {
             return img(image)
                 .size(px(side))
@@ -1723,15 +1724,16 @@ impl Shell {
             .find(|c| c.is_alphanumeric())
             .map(|c| c.to_uppercase().to_string())
             .unwrap_or_else(|| "·".into());
+        // The letter's line is the tile: the sidebar's taller line put it
+        // low in it.
         div()
             .flex_shrink_0()
             .size(px(side))
             .rounded(px(side * 0.28))
             .bg(monogram_color(&host))
-            .flex()
-            .items_center()
-            .justify_center()
             .text_size(px(side * 0.6))
+            .line_height(px(side))
+            .text_center()
             .font_weight(FontWeight::BOLD)
             .text_color(gpui::white())
             .opacity(if tab.loading { 0.6 } else { dim })

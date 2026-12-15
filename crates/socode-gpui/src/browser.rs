@@ -965,13 +965,18 @@ impl BrowserPage {
                     cx.emit(PageChanged);
                 }
             }
-            BrowserEvent::Favicon(favicon) => {
+            // The first address names the icon (history, the saved pane);
+            // the store picks the sharpest of them all.
+            BrowserEvent::Favicon(urls) if !urls.is_empty() => {
+                let favicon = urls[0].clone();
+                crate::favicons::offer(&favicon, &urls, &self.url, cx);
                 self.record_favicon(&favicon, cx);
                 if self.favicon.as_deref() != Some(favicon.as_str()) {
                     self.favicon = Some(favicon);
                     cx.emit(PageChanged);
                 }
             }
+            BrowserEvent::Favicon(_) => {}
             BrowserEvent::Loading {
                 loading,
                 can_go_back,
@@ -4612,7 +4617,7 @@ mod socode_cef {
         Address(String),
         PeekRequested(String),
         Title(String),
-        Favicon(String),
+        Favicon(Vec<String>),
         Loading {
             loading: bool,
             can_go_back: bool,

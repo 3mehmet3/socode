@@ -836,7 +836,7 @@ impl Shell {
                 .w(b.size.width)
                 .h(b.size.height)
         };
-        let favicon = (drop.favicon.as_deref()).and_then(|url| crate::favicons::icon(url, cx));
+        let favicon = (drop.favicon.as_deref()).and_then(|url| crate::favicons::icon(url, 24., cx));
         let card_at = drop.pointer - gpui::point(px(64.), px(28.));
         Some(
             div()
