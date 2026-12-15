@@ -6716,6 +6716,7 @@ dependencies = [
  "rand 0.9.5",
  "redis",
  "regex",
+ "resvg",
  "ring",
  "rquickjs",
  "rusqlite",
