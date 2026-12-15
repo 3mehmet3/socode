@@ -587,17 +587,35 @@ pub(crate) enum BrowseUserError {
 /// Google, which sends a domain it does not host on to its own sign-in.
 pub(crate) fn sign_in_url(email: &str) -> String {
     let email = email.trim();
-    let hint: String = url::form_urlencoded::byte_serialize(email.as_bytes()).collect();
-    let domain = (email.rsplit_once('@')).map_or(String::new(), |(_, d)| d.to_ascii_lowercase());
-    const OUTLOOK: [&str; 4] = ["outlook.com", "hotmail.com", "live.com", "msn.com"];
-    if OUTLOOK.contains(&domain.as_str()) {
+    if outlook_address(email) {
+        let hint: String = url::form_urlencoded::byte_serialize(email.as_bytes()).collect();
         format!("https://outlook.live.com/mail/?login_hint={hint}")
     } else {
-        format!(
-            "https://accounts.google.com/ServiceLogin?service=mail&continue=\
-             https%3A%2F%2Fmail.google.com%2Fmail%2F&Email={hint}"
-        )
+        google_sign_in_url(email, Some("mail"), "https://mail.google.com/mail/")
     }
+}
+
+/// Whether `email` is at one of Outlook's own domains, whose accounts are
+/// Microsoft's; every other address signs in at Google ([`sign_in_url`]).
+pub(crate) fn outlook_address(email: &str) -> bool {
+    const OUTLOOK: [&str; 4] = ["outlook.com", "hotmail.com", "live.com", "msn.com"];
+    let domain =
+        (email.trim().rsplit_once('@')).map_or(String::new(), |(_, d)| d.to_ascii_lowercase());
+    OUTLOOK.contains(&domain.as_str())
+}
+
+/// Google's sign-in with `email` filled in, going on to `continue_url`
+/// once signed in; `service` names the Google service it signs in to
+/// (`mail`, `youtube`), which Google's page names.
+pub(crate) fn google_sign_in_url(email: &str, service: Option<&str>, continue_url: &str) -> String {
+    let encode =
+        |text: &str| -> String { url::form_urlencoded::byte_serialize(text.as_bytes()).collect() };
+    let service = service.map_or(String::new(), |s| format!("service={}&", encode(s)));
+    format!(
+        "https://accounts.google.com/ServiceLogin?{service}continue={}&Email={}",
+        encode(continue_url),
+        encode(email.trim())
+    )
 }
 
 /// The engine profile a user profile's pages browse with: Chromium's
@@ -1705,6 +1723,33 @@ mod tests {
             outlook,
             "https://outlook.live.com/mail/?login_hint=someone%40Hotmail.com"
         );
+        assert_eq!(
+            google,
+            "https://accounts.google.com/ServiceLogin?service=mail&continue=\
+             https%3A%2F%2Fmail.google.com%2Fmail%2F&Email=me%2Bwork%40company.example"
+        );
+    }
+
+    #[test]
+    fn googles_sign_in_goes_on_to_the_page_it_was_asked_from() {
+        assert_eq!(
+            google_sign_in_url(
+                " me@gmail.com",
+                None,
+                "https://drive.google.com/drive/u/0/?q=a&b=c#x"
+            ),
+            "https://accounts.google.com/ServiceLogin?continue=\
+             https%3A%2F%2Fdrive.google.com%2Fdrive%2Fu%2F0%2F%3Fq%3Da%26b%3Dc%23x\
+             &Email=me%40gmail.com"
+        );
+        let youtube = google_sign_in_url("a@b.c", Some("youtube"), "https://www.youtube.com/");
+        assert!(
+            youtube.starts_with("https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F&"),
+            "{youtube}"
+        );
+        assert!(outlook_address(" Someone@LIVE.com "));
+        assert!(!outlook_address("someone@gmail.com"));
+        assert!(!outlook_address("not an address"));
     }
 
     #[test]

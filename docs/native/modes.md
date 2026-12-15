@@ -560,6 +560,39 @@ the user's Chromium profile and its passwords into that profile's vault
 (`modes::user_engine_profile`; the first user's are the default ones). With
 one user the choice is the shared profile or the project's own, as before.
 
+#### Signing in as the user
+
+A browser user's email (given in the New Browser User form) reaches that
+user's pages only: the shell sets it on each page
+(`BrowserPage::set_user_email`, from `BrowseState::user_of` and
+`BrowseState::user`) when the page is made and again whenever the users
+change. Project pages, agents' included, get none, and nothing below ever
+sends the address to a site before the user clicks (`browser/sign_in.rs`).
+
+- **Google sites.** When a page commits on `google.com` (`www.`), Gmail,
+  Drive, Docs, Calendar, Meet, Photos, Keep, Contacts, `youtube.com`
+  (`www.`, `m.`) or YouTube Music over https, and the user's profile has no
+  Google session, a bar over the page (where Save password shows) asks
+  "Sign in to <site> as <email>?". The session is read from the profile's
+  cookies through the page's own CDP session (`Network.getCookies` for
+  `accounts.google.com`, `www.google.com` and `www.youtube.com`): `SID`,
+  `__Secure-1PSID` or `__Secure-3PSID` with a value on `google.com` or
+  `youtube.com` means signed in; a check that fails shows nothing.
+  **Sign in** opens Google's sign-in (`ServiceLogin`) with the address
+  filled in and `continue=` the page (through YouTube's `/signin` on
+  YouTube, which takes the session over there; `modes::google_sign_in_url`).
+  **Not now** keeps the bar away from that site for that user until the app
+  quits. The sign-in pages (`accounts.google.com`, `accounts.youtube.com`)
+  and other Google hosts never show it. Outlook addresses
+  (`modes::outlook_address`) are Microsoft accounts, whose signed-in state
+  has no simple test in cookies: they get no bar.
+- **Other sites' sign-in forms.** When a user name field the password
+  watcher recognises gets the focus on a site with no saved login, the
+  address field shows "Fill as <email>" where "Fill as …" shows for saved
+  logins. A click fills the email into that field only, never a password;
+  saved logins, when the site has any, are offered instead. It shows even
+  with the password manager off.
+
 ### Media and Picture-in-Picture
 
 As SOCode's mini player and automatic PiP.
