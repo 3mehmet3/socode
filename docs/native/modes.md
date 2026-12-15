@@ -27,15 +27,43 @@ it and nothing adds it on its own.
 | Click a mode button | Switch to it |
 | ⌃1 – ⌃4 | The bar's mode at that place |
 | Two-finger swipe over the rail | Next or previous mode, following the fingers |
+| Pull Browser mode's tabs down from the top | Pick a browser user |
+| ⌃⌥→ / ⌃⌥← (Browser mode) | Next / previous browser user, wrapping |
 
 The swipe works like Arc's spaces: the rail's body slides with the fingers,
 the mode bar's pill glides along, and the Browser colour fades in as far as
-the rail has moved. On lift the rail settles on the nearest mode, or the next
+the rail has moved. On lift the rail settles on the nearest stop, or the next
 one when the swipe was a quick flick (`modes::Swipe::settle`). The first few
 points of travel decide the axis: a vertical swipe still scrolls the lists
 under it. Only trackpads (precise deltas) swipe; momentum after the lift and
 mouse wheels never switch. The capture-phase listener is
 `Shell::mode_swipe_catcher`.
+
+**Browser users** (docs/native/browser-dev.md) add no stops: Browser is one
+stop, showing the user on screen (`modes::Stops::with_user`), and a swipe, a
+mode button or a ⌃ key keeps that user.
+
+A user is picked by pulling the tabs down (`modes::UserPull`,
+`shell/browse_users.rs`). A two-finger pull down while Browser mode's tab
+list is at its top slides the tabs down with the fingers over "Pull to
+switch user". Past `PULL_OPEN` points a panel fills the sidebar and lists
+the users one under another, each with its colour, name and email, the one
+on screen checked. Pulling on steps through them every `PULL_STEP` points;
+the picked row grows. A little past the last user comes **New User…**.
+Lifting switches to the picked user (`Shell::browse_switch_user`) or opens
+the New User form; a short pull, or a lift on the user on screen, only lets
+the tabs slide back. Each step is a haptic click on the trackpad
+(`NSHapticFeedbackManager`), and reaching New User a stronger one of three
+clicks. Only trackpads pull; the capture-phase listener is
+`Shell::browse_user_pull_catcher`, which runs before the rail's swipe
+catcher, so a pull never switches modes.
+
+**New Browser User…**, in the pull panel and in Browser's button menu on the
+mode bar, opens a form in the middle of the page on screen: a name, a
+colour, Create (`shell/browse_users.rs`; in Browser mode it draws in the
+child window, §Overlays, so the page's centre is turned into the child
+window's points by the interface scale). Create makes the user
+(`Shell::browse_add_user`) and switches to it.
 
 Settings cover every mode. Picking a mode closes them.
 
@@ -334,13 +362,16 @@ makes a rule. The Command Bar's **Link Routing…** opens the page.
 ### The model and the archive
 
 The sidebar's tabs live in the SOCode browser model (`crates/socode-browser`):
-`BrowseState::model`, with one Space.
-Each model tab shows in a browser pane (`BrowseState::panes`);
+`BrowseState::model`, with a Space per browser user (docs/native/browser-dev.md;
+an older save has one Space, the first user). The sidebar shows the Space on
+screen (`BrowseState::active_user`).
+Each model tab, of every user, shows in a browser pane (`BrowseState::panes`);
 `Shell::browse_reconcile` makes panes for tabs that came and closes those of
-tabs that went, after every change to the model.
+tabs that went, after every change to the model, so switching users closes
+and reloads nothing.
 
 - **⌘W** on a Today tab, **Clear** and **Close Tabs Below** send tabs to the
-  archive; **⇧⌘T** brings back the last one archived.
+  archive; **⇧⌘T** brings back the last one the user on screen archived.
 - Today tabs unseen for 12 hours go to the archive on their own; the page on
   screen and pages playing sound stay.
 - **⌘Z / ⇧⌘Z** (outside the page, whose own editing keys win) undo and redo
@@ -406,6 +437,7 @@ working agent is always in view.
 | ⌘[ / ⌘] | Page back / forward |
 | ⌘L | Command Bar on the page's address |
 | ⌘D | Add to / remove from favourites |
+| ⌃⌥→ / ⌃⌥← | Next / previous browser user, wrapping |
 | ⌘N | A new chat (switches to Dev) |
 | Esc | Never stops an agent from Browser mode |
 
@@ -471,12 +503,56 @@ browser's extensions, sound and mute, memory saver, passwords, permissions
 and downloads work for them unchanged. They belong to no session (owner 0)
 and sit in no tab of the workspace: `workspace.browse.tabs` lists them, which
 keeps `Workspace::prune_browser_panes` and the restore from dropping them.
-They browse with the shared default profile, keep their own history
+The first browser user's browse with the shared default profile, every
+other user's with a profile of its own (`Browser/Profiles/user-profile-<n>`,
+`BrowseState::pane_profile`), which also keys their history, passwords,
+site permissions and extension data. They keep their own history
 (`monocode://browse`), and agents' browser tools do not see them.
 
 Tab icons are fetched once per run by the address Chromium reports
 (`socode_core::browser::favicon`, `favicons.rs`) and saved with the pane;
 a monogram in the site's colour stands in until one arrives.
+
+### Browser users
+
+Settings → Browser → **Users** (`settings/pages/browser_users.rs`) lists the
+browser users (docs/native/browser-dev.md) in their order. Each row edits
+the name and, under it, the email in place (Enter or the check saves
+either; an emptied email is forgotten), picks the colour among
+Browser mode's tints, moves the user up or down, **Show**s it (Settings
+closes and Browser mode comes on screen with that user) and removes it.
+The first user (the default profile's, which project pages share) and the
+last one cannot be removed; removing asks first, saying that the user's
+sign-ins, passwords, history and extension data are deleted from the Mac
+(at the next start). The last row adds a user with a name, a colour (the
+first one no user has, unless chosen) and, if typed, an email; Settings
+does not open its sign-in.
+
+**The user card** sits at the foot of Browser mode's sidebar, under the
+media card and over the mode bar, as Arc keeps its profile and
+Spaces at the foot (`Shell::browse_user_card`, `shell/browse_users.rs`):
+the user's initial on its colour, its name and its email, or a muted "Add
+email". Each user's sidebar has its own, so the card slides with the rail
+between users. A click opens a menu over it (in the child window,
+§Overlays): the users, the one on screen checked (picking one shows it) ·
+**Sign in to Gmail** / **Outlook** (the user's mail sign-in with the
+address filled in, when it has an email) · **Add Email…** / **Edit
+Email…** · **New Browser User…** · **Manage Users…** (this group). The
+email and the new user open the rail's form over the card; the email form
+has the address alone, and Save with it empty forgets it.
+
+Settings only asks: it emits `SettingsEvent::BrowserUser` naming the user by
+its profile, and `Shell::run_browser_user_action` (`shell/settings.rs`)
+makes the change through the `browse_*_user` wrappers and hands the users
+back in `SettingsContext::browser_users`. The Command Bar's **Browser
+Users…** opens the group, and **New Browser User…** its last row with the
+name field focused.
+
+**Import from another browser** goes into a browser user's profile, the
+user on screen unless another is chosen in **Import into**: its cookies into
+the user's Chromium profile and its passwords into that profile's vault
+(`modes::user_engine_profile`; the first user's are the default ones). With
+one user the choice is the shared profile or the project's own, as before.
 
 ### Media and Picture-in-Picture
 
@@ -531,7 +607,9 @@ bar shows it, and otherwise opens the board as a Dev tab
 
 Browser mode washes the sidebar and the frame around its page with a colour,
 as Arc's spaces do: Violet by default, or Blue, Teal, Green, Amber, Rose, or
-Graphite (none), from the Browser button's menu. The page's card stays opaque.
+Graphite (none), from the Browser button's menu. Each browser user has its
+own (`BrowseState::active_tint`; the first user's is the saved `tint`, the
+others' `user_tints`). The page's card stays opaque.
 The wash and the selected tab's fill follow the theme (lighter and weaker in
 light themes). In Dev mode nothing changes.
 
@@ -539,6 +617,8 @@ light themes). In Dev mode nothing changes.
 
 `SOCODE_MODES_DEV=<file>` runs commands a script writes to the file
 (`mode dev|browser`, `tab <url>`, `favorite`, `pin`, `folder <name>`, `name <text>`, `tint <name>`, `hold <pos>`,
-`release`, `compact on|off`, `group <url>`, `shot <png>`) and logs to
+`release`, `compact on|off`, `group <url>`, `users`, `user-add <tint> <name>`,
+`user-switch <i>`, `user-rename <i> <name>`, `user-tint <i> <tint>`,
+`user-move <i> <to>`, `user-remove <i>`, `shot <png>`) and logs to
 `<file>.log`. `shot` draws the window off screen and needs a
 `--features selftest` build; Chromium's pages are not in the picture.

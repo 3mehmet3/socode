@@ -57,12 +57,17 @@ impl Shell {
         }
     }
 
-    /// The browser tabs of this window other than `pane`'s.
+    /// The browser tabs of this window other than `pane`'s. Of Browser
+    /// mode's, only those of `pane`'s browser user (the first user's for
+    /// any other page): one user's tabs are not another's to switch to.
     fn open_browser_tabs(&self, pane: i64, cx: &App) -> Vec<OpenTab> {
+        let browse = &self.workspace.browse;
+        let user = browse.user_of(pane).or_else(|| browse.default_user());
         let mut tabs: Vec<OpenTab> = (self.workspace.browser_panes.iter())
             .filter(|(id, _)| {
                 **id != pane
-                    && (self.workspace.tab_of(**id).is_some() || self.workspace.browse.owns(**id))
+                    && (self.workspace.tab_of(**id).is_some() || browse.owns(**id))
+                    && browse.user_of(**id).is_none_or(|of| Some(of) == user)
             })
             .map(|(id, state)| {
                 let (url, title) = match self.browser_pages.get(id) {

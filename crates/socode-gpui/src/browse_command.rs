@@ -74,6 +74,10 @@ pub(crate) enum Command {
     DevMode,
     /// Settings → Browser, at the link routing rules.
     LinkRouting,
+    /// Settings → Browser, at the browser users.
+    BrowserUsers,
+    /// Settings → Browser, at the new browser user's name.
+    NewBrowserUser,
 }
 
 /// The tab on screen, as the commands need to know it.
@@ -172,7 +176,7 @@ impl Command {
         let favorite = tab.is_some_and(|t| t.favorite);
         let muted = tab.is_some_and(|t| t.muted);
         let any = tab.is_some();
-        let list: [(Command, &str, &str, bool); 43] = [
+        let list: [(Command, &str, &str, bool); 45] = [
             (Command::NewTab, "New Tab", "new tab|open tab", true),
             (
                 Command::NewFolder,
@@ -398,6 +402,18 @@ impl Command {
                 Command::LinkRouting,
                 "Link Routing…",
                 "link routing|air traffic control|routing rules|open links in",
+                true,
+            ),
+            (
+                Command::BrowserUsers,
+                "Browser Users…",
+                "browser users|users|profiles|browser profiles|manage users",
+                true,
+            ),
+            (
+                Command::NewBrowserUser,
+                "New Browser User…",
+                "new browser user|new user|add user|new profile|add browser user",
                 true,
             ),
         ];
@@ -713,6 +729,30 @@ mod tests {
             command,
             Command::DevTools | Command::InspectElements | Command::DockDevTools(_)
         )));
+    }
+
+    #[test]
+    fn browser_users_open_from_the_command_bar() {
+        let first = |typed: &str| {
+            rows(
+                typed,
+                &Facts::default(),
+                vec![],
+                vec![],
+                &[],
+                &CommandBarSearchPreferences::default(),
+                |_| None,
+            )
+            .into_iter()
+            .find_map(|row| match row {
+                Row::Command { command, .. } => Some(command),
+                _ => None,
+            })
+        };
+        assert_eq!(first("new browser user"), Some(Command::NewBrowserUser));
+        assert_eq!(first("add user"), Some(Command::NewBrowserUser));
+        assert_eq!(first("browser users"), Some(Command::BrowserUsers));
+        assert_eq!(first("profiles"), Some(Command::BrowserUsers));
     }
 
     #[test]
