@@ -362,6 +362,17 @@ pub(super) fn native_window(window: &Window) -> Option<usize> {
     (!ns_window.is_null()).then_some(ns_window as usize)
 }
 
+/// GPUI's content view of `window`.
+#[cfg(target_os = "macos")]
+fn native_view(window: &Window) -> Option<*mut objc2::runtime::AnyObject> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return None;
+    };
+    Some(handle.ns_view.as_ptr().cast())
+}
+
 #[cfg(not(target_os = "macos"))]
 pub(super) fn native_window(_: &Window) -> Option<usize> {
     None
@@ -375,6 +386,9 @@ pub(super) fn attach_child(parent: usize, child: &Window) {
         msg_send,
         runtime::{AnyObject, Bool},
     };
+    let Some(view) = native_view(child) else {
+        return;
+    };
     let Some(child) = native_window(child) else {
         return;
     };
@@ -387,11 +401,17 @@ pub(super) fn attach_child(parent: usize, child: &Window) {
         let _: () = msg_send![child, setMovableByWindowBackground: Bool::NO];
         // NSWindowAbove
         let _: () = msg_send![parent, addChildWindow: child, ordered: 1isize];
-        // Exactly over the parent. Placed as a new window, AppKit keeps the
-        // child below the menu bar, which a full screen parent covers: its
-        // menus and forms then drew a menu bar's height too low.
+        // Exactly over the parent. AppKit keeps a titled window below the
+        // menu bar, which a full screen parent covers: the child's menus and
+        // forms, placed in the parent's coordinates, then drew a menu bar's
+        // height too low. A borderless window goes where it is put.
+        let _: () = msg_send![child, setStyleMask: 0usize];
         let frame: objc2_foundation::NSRect = msg_send![parent, frame];
         let _: () = msg_send![child, setFrame: frame, display: Bool::YES];
+        // A new style mask takes the keyboard away: the child wants it back,
+        // for its menu's rows and its form's fields.
+        let _: () = msg_send![child, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+        let _: Bool = msg_send![child, makeFirstResponder: view];
     }
 }
 
