@@ -563,6 +563,9 @@ pub(crate) struct BrowseUser {
     /// What names the user's data on disk (`user-profile-<n>`); `None` for
     /// the default profile, Chromium's own default.
     pub storage_key: Option<String>,
+    /// The email account the user signs in with, as the user gave it (a
+    /// label and the sign-in page's hint; the sign-in itself is the site's).
+    pub email: Option<String>,
 }
 
 /// Why a change to the browser users did not happen.
@@ -576,6 +579,25 @@ pub(crate) enum BrowseUserError {
     LastUser,
     /// The default profile's user stays: its data is Chromium's default.
     DefaultUser,
+}
+
+/// The page a new browser user with `email` starts on: the mail service's
+/// sign-in with the address filled in. Outlook's own domains sign in at
+/// Outlook; every other address (Gmail, a company's Google Workspace) at
+/// Google, which sends a domain it does not host on to its own sign-in.
+pub(crate) fn sign_in_url(email: &str) -> String {
+    let email = email.trim();
+    let hint: String = url::form_urlencoded::byte_serialize(email.as_bytes()).collect();
+    let domain = (email.rsplit_once('@')).map_or(String::new(), |(_, d)| d.to_ascii_lowercase());
+    const OUTLOOK: [&str; 4] = ["outlook.com", "hotmail.com", "live.com", "msn.com"];
+    if OUTLOOK.contains(&domain.as_str()) {
+        format!("https://outlook.live.com/mail/?login_hint={hint}")
+    } else {
+        format!(
+            "https://accounts.google.com/ServiceLogin?service=mail&continue=\
+             https%3A%2F%2Fmail.google.com%2Fmail%2F&Email={hint}"
+        )
+    }
 }
 
 /// The engine profile a user profile's pages browse with: Chromium's
@@ -681,6 +703,10 @@ pub(crate) struct BrowseState {
     /// The colour of each user but the default profile's, by profile.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     user_tints: BTreeMap<UserProfileId, BrowseTint>,
+    /// The email account each user signs in with, when one was given, by
+    /// profile ([`BrowseUser::email`]).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    user_emails: BTreeMap<UserProfileId, String>,
     /// Projects whose pages the sidebar folds away, by path key.
     pub folded: BTreeSet<String>,
     /// Projects' pages in the order the user dragged them into; pages not
@@ -911,6 +937,7 @@ impl BrowseState {
             space: space.id,
             profile,
             storage_key: profile.storage_key(),
+            email: self.user_emails.get(&profile).cloned(),
         })
     }
 
@@ -963,6 +990,23 @@ impl BrowseState {
         } else {
             self.user_tints.insert(profile, tint);
         }
+        Ok(())
+    }
+
+    /// The user at `index` signs in with `email` (trimmed; empty forgets
+    /// it). Only a label and a hint: nothing signs in by it.
+    pub(crate) fn set_user_email(
+        &mut self,
+        index: usize,
+        email: &str,
+    ) -> Result<(), BrowseUserError> {
+        let profile = (self.model.spaces.get(index))
+            .ok_or(BrowseUserError::Unknown)?
+            .user_profile_id;
+        match email.trim() {
+            "" => self.user_emails.remove(&profile),
+            email => self.user_emails.insert(profile, email.to_owned()),
+        };
         Ok(())
     }
 
@@ -1068,6 +1112,7 @@ impl BrowseState {
                 .archive
                 .retain(|entry| entry.user_profile_id != profile);
             self.user_tints.remove(&profile);
+            self.user_emails.remove(&profile);
             // Also forgets the sidebar's undo, which may name the Space.
             (self.model.delete_user_profile(profile)).map_err(|_| BrowseUserError::Unknown)?;
             profile.storage_key()
@@ -1643,6 +1688,50 @@ impl BrowseTint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_users_sign_in_fills_in_its_address() {
+        let google = sign_in_url(" me+work@company.example ");
+        assert!(
+            google.starts_with("https://accounts.google.com/ServiceLogin?"),
+            "{google}"
+        );
+        assert!(
+            google.ends_with("&Email=me%2Bwork%40company.example"),
+            "{google}"
+        );
+        let outlook = sign_in_url("someone@Hotmail.com");
+        assert_eq!(
+            outlook,
+            "https://outlook.live.com/mail/?login_hint=someone%40Hotmail.com"
+        );
+    }
+
+    #[test]
+    fn a_users_email_is_kept_with_it_and_forgotten_when_emptied() {
+        let mut browse = BrowseState::default();
+        let work = browse.add_user("Work", BrowseTint::Blue).unwrap();
+        assert_eq!(browse.user(work).unwrap().email, None);
+        browse.set_user_email(work, " me@company.example ").unwrap();
+        assert_eq!(
+            browse.user(work).unwrap().email.as_deref(),
+            Some("me@company.example")
+        );
+        let saved = serde_json::to_string(&browse).unwrap();
+        let restored: BrowseState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            restored.user(work).unwrap().email.as_deref(),
+            Some("me@company.example")
+        );
+        browse.set_user_email(work, "").unwrap();
+        assert_eq!(browse.user(work).unwrap().email, None);
+        let saved = serde_json::to_value(&browse).unwrap();
+        assert!(saved.get("user_emails").is_none());
+        assert_eq!(
+            browse.set_user_email(99, "x@y.z"),
+            Err(BrowseUserError::Unknown)
+        );
+    }
 
     #[test]
     fn a_title_with_a_count_or_a_chat_mark_is_unread() {

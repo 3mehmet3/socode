@@ -889,6 +889,39 @@ impl Shell {
         Ok(())
     }
 
+    /// The user at `index` signs in with `email` (empty forgets it).
+    pub(crate) fn browse_set_user_email(
+        &mut self,
+        index: usize,
+        email: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), BrowseUserError> {
+        self.workspace.browse.set_user_email(index, email)?;
+        self.browse_users_changed(cx);
+        Ok(())
+    }
+
+    /// Opens the user's mail sign-in ([`crate::modes::sign_in_url`]) as a
+    /// new tab of that user, on screen in Browser mode. Nothing without an
+    /// email.
+    pub(crate) fn browse_open_sign_in(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(email) = (self.workspace.browse.user(index)).and_then(|user| user.email) else {
+            return;
+        };
+        let url = crate::modes::sign_in_url(&email);
+        let tab = self.browse_edit(cx, |model, now| {
+            crate::modes::in_user(model, Some(index), |model| model.new_tab(url, now))
+        });
+        if let Some(pane) = self.workspace.browse.pane_of(tab) {
+            self.browse_select(pane, window, cx);
+        }
+    }
+
     /// The user at `index` moves to `to` in the order.
     pub(crate) fn browse_move_user(
         &mut self,

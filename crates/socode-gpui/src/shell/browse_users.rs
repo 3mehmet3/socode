@@ -22,6 +22,8 @@ const SWATCH: f32 = 22.;
 /// The New Browser User form, while it is open: a name and a colour.
 pub(super) struct UserForm {
     pub(super) input: Entity<input::Input>,
+    /// The email account the user signs in with; optional.
+    email: Entity<input::Input>,
     tint: BrowseTint,
     /// Create was pressed without a name.
     unnamed: bool,
@@ -97,7 +99,10 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .hover(|s| s.bg(content(0.08)))
-                .tooltip(crate::theme::tip(user.name.clone()))
+                .tooltip(crate::theme::tip(match &user.email {
+                    Some(email) => format!("{} ({email})", user.name),
+                    None => user.name.clone(),
+                }))
                 // The button under it would switch modes or start a drag.
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -169,6 +174,16 @@ impl Shell {
             input.set_font_size(13.);
             input
         });
+        let email = cx.new(|cx| {
+            let mut input = input::Input::field(
+                "Email",
+                "Email to sign in with (optional)",
+                content(0.35),
+                cx,
+            );
+            input.set_font_size(13.);
+            input
+        });
         let used: Vec<BrowseTint> = (self.workspace.browse.users().into_iter())
             .map(|user| user.tint)
             .collect();
@@ -179,6 +194,9 @@ impl Shell {
             cx.subscribe(&input, |this, _, _: &input::Submitted, cx| {
                 // Drawn in Browser mode's child window, it acts in the main
                 // one, where the pages and their focus are.
+                this.in_main_window(cx, |this, window, cx| this.create_browse_user(window, cx));
+            }),
+            cx.subscribe(&email, |this, _, _: &input::Submitted, cx| {
                 this.in_main_window(cx, |this, window, cx| this.create_browse_user(window, cx));
             }),
             cx.subscribe(&input, |this, _, _: &input::Changed, cx| {
@@ -192,6 +210,7 @@ impl Shell {
         let focus = input.read(cx).focus_handle(cx);
         self.browse_live.user_form = Some(UserForm {
             input,
+            email,
             tint,
             unnamed: false,
             _events: events,
@@ -244,18 +263,24 @@ impl Shell {
     }
 
     /// Create: the user is made with the name and colour given, and comes
-    /// on screen in Browser mode. Without a name the form stays and says so.
+    /// on screen in Browser mode; with an email, on its mail's sign-in
+    /// page with the address filled in. Without a name the form stays and
+    /// says so.
     pub(super) fn create_browse_user(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &self.browse_live.user_form else {
             return;
         };
         let name = form.input.read(cx).content.trim().to_string();
+        let email = form.email.read(cx).content.trim().to_string();
         let tint = form.tint;
         match self.browse_add_user(&name, tint, cx) {
             Ok(user) => {
                 self.browse_live.user_form = None;
                 // Its page, or the bar for its first tab, takes the keyboard.
                 self.show_browse_user(user, window, cx);
+                if !email.is_empty() && self.browse_set_user_email(user, &email, cx).is_ok() {
+                    self.browse_open_sign_in(user, window, cx);
+                }
                 self.invalidate_chrome(cx);
                 cx.notify();
             }
@@ -353,6 +378,21 @@ impl Shell {
                     .text_size(px(13.))
                     .text_color(content(1.))
                     .child(form.input.clone()),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "browse-user-email".into())
+                    .h(px(30.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(7.))
+                    .bg(content(0.06))
+                    .border_1()
+                    .border_color(outline)
+                    .text_size(px(13.))
+                    .text_color(content(1.))
+                    .child(form.email.clone()),
             )
             .when(form.unnamed, |d| {
                 d.child(
