@@ -484,6 +484,32 @@ Tab icons are fetched once per run by the address Chromium reports
 (`socode_core::browser::favicon`, `favicons.rs`) and saved with the pane;
 a monogram in the site's colour stands in until one arrives.
 
+### Browser users
+
+Settings → Browser → **Users** (`settings/pages/browser_users.rs`) lists the
+browser users (docs/native/browser-dev.md) in their order. Each row edits
+the name in place (Enter or the check saves it), picks the colour among
+Browser mode's tints, moves the user up or down, **Show**s it (Settings
+closes and Browser mode comes on screen with that user) and removes it.
+The first user (the default profile's, which project pages share) and the
+last one cannot be removed; removing asks first, saying that the user's
+sign-ins, passwords, history and extension data are deleted from the Mac
+(at the next start). The last row adds a user with a name and a colour (the
+first one no user has, unless chosen).
+
+Settings only asks: it emits `SettingsEvent::BrowserUser` naming the user by
+its profile, and `Shell::run_browser_user_action` (`shell/settings.rs`)
+makes the change through the `browse_*_user` wrappers and hands the users
+back in `SettingsContext::browser_users`. The Command Bar's **Browser
+Users…** opens the group, and **New Browser User…** its last row with the
+name field focused.
+
+**Import from another browser** goes into a browser user's profile, the
+user on screen unless another is chosen in **Import into**: its cookies into
+the user's Chromium profile and its passwords into that profile's vault
+(`modes::user_engine_profile`; the first user's are the default ones). With
+one user the choice is the shared profile or the project's own, as before.
+
 ### Media and Picture-in-Picture
 
 As SOCode's mini player and automatic PiP.

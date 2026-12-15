@@ -768,6 +768,13 @@ impl Shell {
             Command::LinkRouting => {
                 self.open_settings(crate::settings::Section::Browser, window, cx)
             }
+            Command::BrowserUsers | Command::NewBrowserUser => {
+                self.open_settings(crate::settings::Section::Browser, window, cx);
+                if let Some(settings) = self.settings.clone() {
+                    let new = command == Command::NewBrowserUser;
+                    settings.update(cx, |view, cx| view.open_browser_users(new, window, cx));
+                }
+            }
         }
     }
 
