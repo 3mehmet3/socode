@@ -599,7 +599,15 @@ impl Shell {
             .text_size(px(11.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(gpui::white())
-            .child(user_initial(&user.name));
+            // The letter's line is the circle: a line height of its own
+            // (the sidebar's is taller) put it low and to one side.
+            .child(
+                div()
+                    .size(px(AVATAR))
+                    .line_height(px(AVATAR))
+                    .text_center()
+                    .child(user_initial(&user.name)),
+            );
         let detail = match &user.email {
             Some(email) => div()
                 .debug_selector(|| "browse-user-card-email".into())
