@@ -60,10 +60,13 @@ catcher, so a pull never switches modes.
 
 **New Browser User…**, in the pull panel and in Browser's button menu on the
 mode bar, opens a form in the middle of the page on screen: a name, a
-colour, Create (`shell/browse_users.rs`; in Browser mode it draws in the
-child window, §Overlays, so the page's centre is turned into the child
-window's points by the interface scale). Create makes the user
-(`Shell::browse_add_user`) and switches to it.
+colour, an optional email, Create (`shell/browse_users.rs`; in Browser mode
+it draws in the child window, §Overlays, so the page's centre is turned into
+the child window's points by the interface scale). Create makes the user
+(`Shell::browse_add_user`) and switches to it, on one tab, selected: with
+an email, its mail's sign-in with the address filled in
+(`Shell::browse_open_sign_in`, `modes::sign_in_url`); without, a new tab,
+the one ⌘T opens (`Shell::browse_open_user_tab`).
 
 Settings cover every mode. Picking a mode closes them.
 
@@ -570,6 +573,61 @@ user on screen unless another is chosen in **Import into**: its cookies into
 the user's Chromium profile and its passwords into that profile's vault
 (`modes::user_engine_profile`; the first user's are the default ones). With
 one user the choice is the shared profile or the project's own, as before.
+
+#### Signing in as the user
+
+A browser user's email (given in the New Browser User form) reaches that
+user's pages only: the shell sets it on each page
+(`BrowserPage::set_user_email`, from `BrowseState::user_of` and
+`BrowseState::user`) when the page is made and again whenever the users
+change. Project pages, agents' included, get none, and nothing below ever
+sends the address to a site before the user clicks (`browser/sign_in.rs`).
+
+- **Google sites.** For any address but Outlook's: when a page commits on `google.com` (`www.`), Gmail,
+  Drive, Docs, Calendar, Meet, Photos, Keep, Contacts, `youtube.com`
+  (`www.`, `m.`) or YouTube Music over https, and the user's profile has no
+  Google session, a bar over the page (where Save password shows) asks
+  "Sign in to <site> as <email>?". The session is read from the profile's
+  cookies through the page's own CDP session (`Network.getCookies` for
+  `accounts.google.com`, `www.google.com` and `www.youtube.com`): `SID`,
+  `__Secure-1PSID` or `__Secure-3PSID` with a value on `google.com` or
+  `youtube.com` means signed in; a check that fails shows nothing.
+  **Sign in** opens Google's sign-in (`ServiceLogin`) with the address
+  filled in and `continue=` the page (through YouTube's `/signin` on
+  YouTube, which takes the session over there; `modes::google_sign_in_url`).
+  **Not now** keeps the bar away from that site for that user until the app
+  quits. The sign-in pages (`accounts.google.com`, `accounts.youtube.com`)
+  and other Google hosts never show it.
+- **Microsoft sites.** Outlook addresses (`modes::outlook_address`:
+  `outlook.com`, `hotmail.com`, `live.com`, `msn.com`) are Microsoft
+  accounts, offered the same bar on Outlook (`outlook.live.com`,
+  `outlook.office.com`, `outlook.office365.com`), Microsoft's sign-in pages
+  (`login.live.com`, `login.microsoftonline.com`) and the account pages
+  (`account.microsoft.com`), over https. Their session has no simple cookie
+  test, so the committed address decides (`sign_in::microsoft_signed_in`):
+  Outlook's pages are signed in but its front door (`/`, `/owa/`), as a
+  signed-out visit to the mail goes on to a sign-in page; the account
+  pages are signed in but their signed-out landing (`/account`); a sign-in
+  page asks where a sign-in starts (`login.srf`, `oauth20_authorize.srf`,
+  OAuth's `…/authorize`, SAML, WS-Federation) unless its `login_hint` or
+  `username` already is the address; sign-out pages never ask. **Sign
+  in** loads the sign-in page again with `login_hint=` the address, Outlook's
+  mail with the hint (as a new user's sign-in), or, from the account pages,
+  `login.live.com` with the hint. **Not now** works as on Google's.
+- **Other sites' sign-in forms.** When a user name field the password
+  watcher recognises gets the focus on a site with no saved login, the
+  address field shows "Fill as <email>" where "Fill as …" shows for saved
+  logins, but only in a sign-in form (`sign_in::sign_in_form`): the field's
+  form (or, outside any form, the document's formless fields) has a
+  password field, shown or not (a two-step sign-in hides it); the field
+  says `autocomplete="username"`; or its frame is a sign-in page by its
+  address (Google's and Microsoft's sign-in hosts, or a path part with
+  `login`, `signin`, `sign-in`, `sign_in`, `log-in`, `logon` or `auth`
+  but not `author`). A newsletter's email box gets nothing. The watcher
+  reports what decides it with the focus (`formPassword`, `autocomplete`,
+  `url`). A click fills the email into that field only, never a password;
+  saved logins, when the site has any, are offered instead. It shows even
+  with the password manager off.
 
 ### Media and Picture-in-Picture
 

@@ -50,6 +50,7 @@ impl Shell {
             })
         });
         let links = self.browser_page_links(pane, cx);
+        let email = self.browser_pane_email(pane);
         let page = cx.new(|cx| {
             let mut page = BrowserPage::new(state.url, state.title, zoom, profiles, cx);
             // A restored tab's address was the page's before.
@@ -57,6 +58,7 @@ impl Shell {
             page.set_profile(profile, cx);
             page.set_history(history, !state.fresh, state.opened_by.is_some());
             page.links = Some(links);
+            page.set_user_email(email, cx);
             page.devtools_scope = devtools_scope;
             page.restore_dev_tools(
                 state.docked_devtools,
@@ -266,6 +268,25 @@ impl Shell {
             }
         })
         .detach();
+    }
+
+    /// The email of the browser user whose page `pane` is; `None` for a
+    /// project's page (docs/native/modes.md §"Signing in as the user").
+    fn browser_pane_email(&self, pane: i64) -> Option<String> {
+        let browse = &self.workspace.browse;
+        browse.user(browse.user_of(pane)?)?.email
+    }
+
+    /// The browser users changed (an email given, changed or forgotten):
+    /// their pages learn their user's email again.
+    pub(super) fn refresh_browser_page_emails(&mut self, cx: &mut Context<Self>) {
+        let pages: Vec<(i64, Entity<BrowserPage>)> = (self.browser_pages.iter())
+            .map(|(pane, (page, _))| (*pane, page.clone()))
+            .collect();
+        for (pane, page) in pages {
+            let email = self.browser_pane_email(pane);
+            page.update(cx, |page, cx| page.set_user_email(email, cx));
+        }
     }
 
     /// A browser pane's page, under its group's strip.

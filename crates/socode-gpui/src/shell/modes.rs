@@ -955,6 +955,8 @@ impl Shell {
 
     fn browse_users_changed(&mut self, cx: &mut Context<Self>) {
         self.persist(cx);
+        // Their pages offer to sign in with their user's email.
+        self.refresh_browser_page_emails(cx);
         // Settings' Users list follows changes made elsewhere (the rail's
         // New User form, ⌃⌥ keys).
         self.sync_settings(cx);
