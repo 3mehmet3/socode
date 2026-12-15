@@ -10,6 +10,7 @@ mod browse_media;
 mod browse_organize;
 mod browse_peek;
 mod browse_split;
+mod browse_users;
 mod browse_watch;
 pub(crate) mod browser_agent;
 mod browser_audio;
@@ -9015,6 +9016,11 @@ impl Render for Shell {
             .children(
                 (!self.browse_overlay_wanted())
                     .then(|| self.menu_layer(cx))
+                    .flatten(),
+            )
+            .children(
+                (!self.browse_overlay_wanted())
+                    .then(|| self.browse_user_form_layer(cx))
                     .flatten(),
             )
             .children(self.drag_ghost(cx))

@@ -26,16 +26,50 @@ it and nothing adds it on its own.
 | --- | --- |
 | Click a mode button | Switch to it |
 | ⌃1 – ⌃4 | The bar's mode at that place |
-| Two-finger swipe over the rail | Next or previous mode, following the fingers |
+| Two-finger swipe over the rail | Next or previous stop, following the fingers |
+| Click a user's dot under Browser | Browser mode, with that user |
+| ⌃⌥→ / ⌃⌥← (Browser mode) | Next / previous browser user, wrapping |
 
 The swipe works like Arc's spaces: the rail's body slides with the fingers,
 the mode bar's pill glides along, and the Browser colour fades in as far as
-the rail has moved. On lift the rail settles on the nearest mode, or the next
+the rail has moved. On lift the rail settles on the nearest stop, or the next
 one when the swipe was a quick flick (`modes::Swipe::settle`). The first few
 points of travel decide the axis: a vertical swipe still scrolls the lists
 under it. Only trackpads (precise deltas) swipe; momentum after the lift and
 mouse wheels never switch. The capture-phase listener is
 `Shell::mode_swipe_catcher`.
+
+**Browser users** (docs/native/browser-dev.md) are stops of their own: the
+swipe moves over the bar's modes with Browser expanded to one stop per user,
+in the users' order (`modes::Stops`), so with Personal and Work it goes
+`Dev → Browser·Personal → Browser·Work → Sprint`. With one user the stops
+are the bar's modes and nothing changes. Positions (`Shell::mode_position`,
+`ModeSlide`, `Swipe`) count stops; the pill's place is
+`Stops::bar_place`, which stays on Browser between its users. Swiping from
+the mode before Browser lands on the first user, from the mode after it on
+the last; a mode button or ⌃ key keeps the user on screen. Settling on a
+user's stop switches to it (`Shell::browse_switch_user`), and its colour
+crossfades with the other user's in the wash and the pill
+(`Stops::users_between`, `BrowseTint::wash_toward`).
+
+While the rail slides between two users, both sidebars show, as two modes'
+bodies do. The sidebar reads the user on screen (the model's active Space,
+the page on screen), so the other user's is drawn by putting that user on
+screen for its drawing only and back right after
+(`Shell::browse_sidebar_of`): nothing is saved, focused or loaded, and the
+rows' fade-in and the media card stay the shown user's. Each user's body
+has its own element ids (by its Space), so scroll places stay apart. The
+layouts without the project rail do not slide the browser's sidebar: it
+changes when the swipe settles.
+
+With two users or more, Browser's button on the bar carries a dot per user
+after its label, the user on screen filled with its colour (as far as the
+rail is on it); a dot's tooltip names its user. A "+" after the dots
+(under the pointer only while there is one user) and **New Browser User…**
+in the button's menu open a form over the button: a name, a colour, Create
+(`shell/browse_users.rs`; in Browser mode it draws in the child window,
+§Overlays). Create makes the user (`Shell::browse_add_user`) and switches to
+it. The compact rail shows the dots alone, under Browser's icon.
 
 Settings cover every mode. Picking a mode closes them.
 
@@ -409,6 +443,7 @@ working agent is always in view.
 | ⌘[ / ⌘] | Page back / forward |
 | ⌘L | Command Bar on the page's address |
 | ⌘D | Add to / remove from favourites |
+| ⌃⌥→ / ⌃⌥← | Next / previous browser user, wrapping |
 | ⌘N | A new chat (switches to Dev) |
 | Esc | Never stops an agent from Browser mode |
 

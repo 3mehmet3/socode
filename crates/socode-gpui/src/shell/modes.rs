@@ -13,7 +13,9 @@
 //! its own history.
 use super::*;
 use crate::browser::PageRequest;
-use crate::modes::{AppMode, BrowseSection, BrowseTint, BrowseUserError, ModeSlide, Swipe};
+use crate::modes::{
+    AppMode, BrowseSection, BrowseTint, BrowseUserError, ModeSlide, Stop, Stops, Swipe,
+};
 use gpui::{Div, ScrollDelta, ScrollWheelEvent, Stateful, TouchPhase};
 use std::time::{Duration, Instant};
 
@@ -50,7 +52,11 @@ actions!(
         BrowseRedo,
         /// The next mode of the bar, wrapping.
         NextMode,
-        PreviousMode
+        PreviousMode,
+        /// ⌃⌥→ and ⌃⌥← in Browser mode: the next or previous browser user,
+        /// wrapping.
+        BrowseNextUser,
+        BrowsePreviousUser
     ]
 );
 
@@ -99,6 +105,8 @@ pub(super) fn bind(cx: &mut App) {
         KeyBinding::new(&format!("{m}-shift-c"), BrowseCopyLink, browse),
         KeyBinding::new("alt-d", BrowseDuplicate, browse),
         KeyBinding::new(&format!("{m}-shift-z"), BrowseRedo, browse),
+        KeyBinding::new("ctrl-alt-right", BrowseNextUser, browse),
+        KeyBinding::new("ctrl-alt-left", BrowsePreviousUser, browse),
         // Also from the Copilot's own composer, outside the page's context.
         KeyBinding::new(
             &format!("{m}-e"),
@@ -168,22 +176,59 @@ impl Shell {
         self.workspace.mode == AppMode::Browser && self.settings.is_none()
     }
 
-    /// Where the rail is between the bar's modes: mid-swipe, mid-slide, or
-    /// at rest on the mode.
+    /// The places the rail rests at: the bar's modes, Browser once per
+    /// browser user (docs/native/modes.md §Switching).
+    pub(super) fn mode_stops(&self) -> Stops {
+        Stops::new(
+            &self.workspace.mode_bar.shown,
+            self.workspace.browse.user_count(),
+        )
+    }
+
+    /// The stop on screen: the mode's, for Browser the user on screen's.
+    /// An unpinned plugin mode sits past the last.
+    fn current_stop(&self, stops: &Stops) -> usize {
+        stops
+            .index(self.workspace.mode, self.workspace.browse.active_user())
+            .unwrap_or(stops.len())
+    }
+
+    /// Where the rail is between the stops ([`Self::mode_stops`]):
+    /// mid-swipe, mid-slide, or at rest on the mode (and user) on screen.
     pub(super) fn mode_position(&self) -> f32 {
-        let bar = &self.workspace.mode_bar;
+        let stops = self.mode_stops();
         if let Some(swipe) = self
             .mode_swipe
             .as_ref()
             .filter(|s| s.horizontal == Some(true))
         {
-            return swipe.position(self.mode_swipe_width, bar.shown.len());
+            return swipe.position(self.mode_swipe_width, stops.len());
         }
         if let Some(slide) = &self.mode_slide {
             return slide.at(Instant::now()).0;
         }
-        // An unpinned plugin mode sits past the bar's last.
-        bar.index(self.workspace.mode).unwrap_or(bar.shown.len()) as f32
+        self.current_stop(&stops) as f32
+    }
+
+    /// Where the mode bar's pill is between the bar's buttons: it follows
+    /// the rail, and stays on Browser between its users.
+    pub(super) fn mode_bar_position(&self) -> f32 {
+        self.mode_stops().bar_place(self.mode_position())
+    }
+
+    /// The colours of the browser users the rail is between: the user
+    /// before, the user after and how far it is toward the second. At rest,
+    /// and away from Browser mode, the user on screen's.
+    pub(super) fn browse_tints_in_view(&self) -> (BrowseTint, BrowseTint, f32) {
+        let browse = &self.workspace.browse;
+        let tint = |user: usize| browse.user(user).map_or(browse.active_tint(), |u| u.tint);
+        if self.mode_moving()
+            && let Some((a, b, t)) = self.mode_stops().users_between(self.mode_position())
+        {
+            return (tint(a), tint(b), t);
+        }
+        let active = browse.active_tint();
+        (active, active, 0.)
     }
 
     /// The rail is between modes: a frame is needed until it settles.
@@ -222,10 +267,7 @@ impl Shell {
         if self.settings.is_some() {
             return 0.;
         }
-        match self.workspace.mode_bar.index(AppMode::Browser) {
-            Some(ix) => crate::modes::presence(ix, self.mode_position()),
-            None => 0.,
-        }
+        self.mode_stops().browser(self.mode_position())
     }
 
     /// Shows `mode`, sliding the rail there from where it is.
@@ -252,7 +294,8 @@ impl Shell {
         {
             return self.plugin_mode_as_tab(id, window, cx);
         }
-        let Some(to) = self.workspace.mode_bar.index(mode) else {
+        let stops = self.mode_stops();
+        let Some(to) = stops.index(mode, self.workspace.browse.active_user()) else {
             return;
         };
         let to = to as f32;
@@ -279,6 +322,55 @@ impl Shell {
         }
         self.invalidate_chrome(cx);
         cx.notify();
+    }
+
+    /// Goes to `stop`: its mode, and for Browser its user, sliding the rail
+    /// there from `from`.
+    fn switch_stop(&mut self, stop: Stop, from: f32, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(user) = stop.user
+            && self.workspace.mode_bar.shown.contains(&stop.mode)
+        {
+            // The user first, so the mode comes in on it and the slide
+            // ends on its stop.
+            let _ = self.browse_switch_user(user, window, cx);
+        }
+        self.switch_mode(stop.mode, from, window, cx);
+    }
+
+    /// Shows browser user `user` in Browser mode, sliding the rail to its
+    /// stop: the mode bar's dots, ⌃⌥→ / ⌃⌥←, a user just made.
+    pub(super) fn show_browse_user(
+        &mut self,
+        user: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if user >= self.workspace.browse.user_count() {
+            return;
+        }
+        let from = self.mode_position();
+        self.mode_swipe = None;
+        let stop = Stop {
+            mode: AppMode::Browser,
+            user: Some(user),
+        };
+        self.switch_stop(stop, from, window, cx);
+    }
+
+    /// ⌃⌥→ / ⌃⌥←: the next (`1`) or previous (`-1`) browser user, wrapping,
+    /// while Browser mode is on screen.
+    pub(super) fn step_browse_user(
+        &mut self,
+        step: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self.workspace.browse.user_count();
+        if !self.browser_mode() || count < 2 {
+            return;
+        }
+        let user = crate::modes::step_user(self.workspace.browse.active_user(), step, count);
+        self.show_browse_user(user, window, cx);
     }
 
     /// The bar's mode at `ix`, if it has one.
@@ -341,7 +433,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.settings.is_some() || self.workspace.mode_bar.shown.len() < 2 {
+        let stops = self.mode_stops();
+        if self.settings.is_some() || stops.len() < 2 {
             self.mode_swipe = None;
             return false;
         }
@@ -352,13 +445,11 @@ impl Shell {
         let (dx, dy) = (delta.x.as_f32(), delta.y.as_f32());
         match event.touch_phase {
             TouchPhase::Started => {
-                // From the mode a slide is on its way to.
+                // From the stop a slide is on its way to.
                 let start = match &self.mode_slide {
                     Some(slide) => slide.target().round().max(0.) as usize,
-                    None => self
-                        .workspace
-                        .mode_bar
-                        .index(self.workspace.mode)
+                    None => Some(self.current_stop(&stops))
+                        .filter(|stop| *stop < stops.len())
                         .unwrap_or(0),
                 };
                 let mut swipe = Swipe::new(start);
@@ -393,8 +484,9 @@ impl Shell {
         }
     }
 
-    /// The fingers lifted: the rail settles on the nearest mode, or the
-    /// next one if the swipe was quick enough.
+    /// The fingers lifted: the rail settles on the nearest stop, or the
+    /// next one if the swipe was quick enough: a mode, or Browser with one
+    /// of its users.
     fn finish_mode_swipe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mode_swipe_at = None;
         let Some(swipe) = self.mode_swipe.take() else {
@@ -403,12 +495,12 @@ impl Shell {
         if swipe.horizontal != Some(true) {
             return;
         }
-        let count = self.workspace.mode_bar.shown.len();
+        let stops = self.mode_stops();
         let width = self.mode_swipe_width;
-        let from = swipe.position(width, count);
-        let target = swipe.settle(width, count);
-        let mode = self.workspace.mode_bar.shown[target];
-        self.switch_mode(mode, from, window, cx);
+        let from = swipe.position(width, stops.len());
+        if let Some(stop) = stops.get(swipe.settle(width, stops.len())) {
+            self.switch_stop(stop, from, window, cx);
+        }
     }
 
     // ---- The mode bar ----
@@ -458,6 +550,12 @@ impl Shell {
         items.extend(crate::plugin_views::surfaces::overflow_items(&bar.shown));
         if mode == AppMode::Browser {
             items.push(MenuItem::Separator);
+            items.push(
+                MenuAction::new("new-user", "New Browser User…")
+                    .icon("plus")
+                    .into(),
+            );
+            items.push(MenuItem::Separator);
             items.push(MenuItem::Header("Browser color".into()));
             let current = self.workspace.browse.active_tint();
             for tint in BrowseTint::ALL {
@@ -488,6 +586,7 @@ impl Shell {
         let bar = &mut self.workspace.mode_bar;
         match action {
             "switch" => return self.set_mode(mode, window, cx),
+            "new-user" => return self.open_browse_user_form(window, cx),
             "left" => {
                 bar.shift(mode, -1);
             }
@@ -1717,6 +1816,14 @@ impl Shell {
         }))
         .on_action(cx.listener(|this, _: &NextMode, window, cx| this.step_mode(1, window, cx)))
         .on_action(cx.listener(|this, _: &PreviousMode, window, cx| this.step_mode(-1, window, cx)))
+        .on_action(
+            cx.listener(|this, _: &BrowseNextUser, window, cx| {
+                this.step_browse_user(1, window, cx)
+            }),
+        )
+        .on_action(cx.listener(|this, _: &BrowsePreviousUser, window, cx| {
+            this.step_browse_user(-1, window, cx)
+        }))
         .on_action(cx.listener(|this, _: &BrowseNewTab, window, cx| {
             if this.browser_mode() {
                 this.browse_open_command_bar(super::command_bar::BarTarget::NewTab, window, cx);
@@ -2537,5 +2644,154 @@ mod tests {
         window
             .update(visual, |shell, _, _| assert!(shell.mode_swipe.is_none()))
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_swipe_stops_at_each_browser_user(cx: &mut TestAppContext) {
+        let (window, _) = browse_window(cx);
+        let wheel = |dx: f32, phase: TouchPhase| ScrollWheelEvent {
+            position: gpui::point(px(40.), px(300.)),
+            delta: ScrollDelta::Pixels(gpui::point(px(dx), px(0.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: phase,
+        };
+        // Fingers `dx` points a step, six steps, then lifted.
+        let swipe = |shell: &mut Shell, dx: f32, window: &mut Window, cx: &mut Context<Shell>| {
+            shell.mode_wheel(&wheel(0., TouchPhase::Started), 220., window, cx);
+            for _ in 0..6 {
+                shell.mode_wheel(&wheel(dx, TouchPhase::Moved), 220., window, cx);
+            }
+            shell.mode_wheel(&wheel(0., TouchPhase::Ended), 220., window, cx);
+        };
+        let (first, w) = window
+            .update(cx, |shell, window, cx| {
+                shell.set_mode(AppMode::Browser, window, cx);
+                let first = shell.workspace.browse.today()[0];
+                let work = shell.browse_add_user("Work", BrowseTint::Blue, cx).unwrap();
+                assert_eq!(shell.mode_stops().len(), 3);
+                shell.browse_switch_user(work, window, cx).unwrap();
+                let w =
+                    shell.browse_new_tab(Some("https://w.test/".into()), None, true, window, cx);
+                shell.browse_switch_user(0, window, cx).unwrap();
+                // On to Work: still Browser mode, Work on screen.
+                swipe(shell, -20., window, cx);
+                assert_eq!(shell.workspace.mode, AppMode::Browser);
+                assert_eq!(shell.workspace.browse.active_user(), work);
+                assert_eq!(shell.mode_position(), 2.);
+                // Past the last user nothing is left: it springs back.
+                swipe(shell, -20., window, cx);
+                assert_eq!(shell.workspace.browse.active_user(), work);
+                // Back to the first user, then to Dev.
+                swipe(shell, 20., window, cx);
+                assert_eq!(shell.workspace.browse.active_user(), 0);
+                assert_eq!(shell.workspace.browse.active, Some(first));
+                swipe(shell, 20., window, cx);
+                assert_eq!(shell.workspace.mode, AppMode::Dev);
+                // The bar's button keeps the user on screen; a swipe from
+                // Dev comes to the first user.
+                shell.browse_switch_user(work, window, cx).unwrap();
+                shell.set_mode(AppMode::Browser, window, cx);
+                assert_eq!(shell.workspace.browse.active_user(), work);
+                assert_eq!(shell.mode_bar_position(), 1.);
+                shell.set_mode(AppMode::Dev, window, cx);
+                swipe(shell, -20., window, cx);
+                assert_eq!(shell.workspace.mode, AppMode::Browser);
+                assert_eq!(shell.workspace.browse.active_user(), 0);
+                (first, w)
+            })
+            .unwrap();
+        // Held between the two users, the rail draws both sidebars; the
+        // user on screen stays as it was.
+        window
+            .update(cx, |shell, window, cx| {
+                shell.mode_wheel(&wheel(0., TouchPhase::Started), 220., window, cx);
+                for _ in 0..4 {
+                    shell.mode_wheel(&wheel(-20., TouchPhase::Moved), 220., window, cx);
+                }
+                let position = shell.mode_position();
+                assert!(position > 1.2 && position < 2., "{position}");
+                assert_eq!(shell.mode_bar_position(), 1.);
+                assert_eq!(shell.browser_presence(), 1.);
+                let (from, to, toward) = shell.browse_tints_in_view();
+                assert_eq!((from, to), (BrowseTint::Violet, BrowseTint::Blue));
+                assert!(toward > 0.2 && toward < 1.);
+            })
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("mode-user-0").is_some());
+        assert!(visual.debug_bounds("mode-user-1").is_some());
+        for pane in [first, w] {
+            let row = Box::leak(format!("browse-tab-{pane}").into_boxed_str());
+            assert!(visual.debug_bounds(row).is_some(), "{row}");
+        }
+        window
+            .update(cx, |shell, window, cx| {
+                assert_eq!(shell.workspace.browse.active_user(), 0);
+                assert_eq!(shell.workspace.browse.active, Some(first));
+                assert!(shell.workspace.browse.model.active_space == 0);
+                shell.mode_wheel(&wheel(0., TouchPhase::Ended), 220., window, cx);
+                assert_eq!(shell.workspace.browse.active_user(), 1);
+                assert_eq!(shell.workspace.browse.active, Some(w));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn keys_and_dots_switch_users_and_the_form_makes_one(cx: &mut TestAppContext) {
+        let (window, _) = browse_window(cx);
+        window
+            .update(cx, |shell, window, cx| {
+                // One user: the keys do nothing.
+                shell.set_mode(AppMode::Browser, window, cx);
+                shell.step_browse_user(1, window, cx);
+                assert_eq!(shell.workspace.browse.active_user(), 0);
+                // The form: no name, no user; then Teal "Work".
+                shell.open_browse_user_form(window, cx);
+                assert!(shell.browse_user_form_open());
+                shell.create_browse_user(window, cx);
+                assert_eq!(shell.workspace.browse.user_count(), 1);
+                assert!(shell.browse_user_form_open());
+                shell.set_browse_user_form_tint(BrowseTint::Teal, cx);
+                let input = shell.browse_live.user_form.as_ref().unwrap().input.clone();
+                input.update(cx, |input, cx| input.set_text("Work".into(), cx));
+                shell.create_browse_user(window, cx);
+                assert!(!shell.browse_user_form_open());
+                assert_eq!(shell.workspace.browse.user_count(), 2);
+                assert_eq!(shell.workspace.browse.active_user(), 1);
+                let work = shell.workspace.browse.user(1).unwrap();
+                assert_eq!((work.name.as_str(), work.tint), ("Work", BrowseTint::Teal));
+                // ⌃⌥→ wraps to the first user, ⌃⌥← back to Work.
+                shell.step_browse_user(1, window, cx);
+                assert_eq!(shell.workspace.browse.active_user(), 0);
+                shell.step_browse_user(-1, window, cx);
+                assert_eq!(shell.workspace.browse.active_user(), 1);
+                // Not in Dev mode.
+                shell.set_mode(AppMode::Dev, window, cx);
+                shell.step_browse_user(1, window, cx);
+                assert_eq!(shell.workspace.browse.active_user(), 1);
+            })
+            .unwrap();
+        // A dot comes to its user in Browser mode.
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        let dot = visual
+            .debug_bounds("mode-user-0")
+            .expect("the first user's dot");
+        visual.simulate_click(dot.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(shell.workspace.mode, AppMode::Browser);
+                assert_eq!(shell.workspace.browse.active_user(), 0);
+            })
+            .unwrap();
+        // The "+" opens the form.
+        let add = visual
+            .debug_bounds("mode-user-add")
+            .expect("the + for a new user");
+        visual.simulate_click(add.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("browse-user-form").is_some());
     }
 }

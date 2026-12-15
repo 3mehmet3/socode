@@ -524,9 +524,11 @@ impl Shell {
         let width = self.project_rail_drawn_width() - 1.;
         let body = self.mode_slider(
             width,
-            |this, mode, cx| match mode {
+            |this, stop, cx| match stop.mode {
                 crate::modes::AppMode::Dev => this.project_rail_dev_body(compact, cx),
-                crate::modes::AppMode::Browser => this.browse_sidebar(compact, cx),
+                // A user's sidebar, also one not on screen while the rail
+                // slides to or from it.
+                crate::modes::AppMode::Browser => this.browse_sidebar_of(stop.user, compact, cx),
                 crate::modes::AppMode::Sprint => this.sprint_rail_body(compact, cx),
                 crate::modes::AppMode::Plugin(id) => {
                     crate::plugin_views::surfaces::rail_body(id, compact)

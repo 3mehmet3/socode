@@ -87,7 +87,10 @@ impl Shell {
     /// it is drawn in the child window, not in the main one.
     pub(super) fn browse_overlay_wanted(&self) -> bool {
         self.browse_overlay_available()
-            && (self.menu.is_some() || self.command_bar.is_some() || self.browse_page_popover)
+            && (self.menu.is_some()
+                || self.command_bar.is_some()
+                || self.browse_page_popover
+                || self.browse_user_form_open())
     }
 
     /// The pages whose popovers the child window draws.
@@ -150,6 +153,7 @@ impl Shell {
             self.close_menu(cx);
             self.command_bar = None;
             self.close_browse_page_popovers(cx);
+            self.drop_browse_user_form(cx);
         }
         let wanted = self.browse_overlay_wanted();
         match (
@@ -177,6 +181,7 @@ impl Shell {
                     .command_bar
                     .as_ref()
                     .map(|bar| bar.input.read(cx).focus_handle(cx)))
+                .or_else(|| shell.browse_user_form_focus(cx))
                 .or_else(|| {
                     shell
                         .menu
@@ -239,6 +244,18 @@ impl Shell {
         }
     }
 
+    /// Gives `focus` the child window's keyboard when it is open, as what
+    /// opened in it while it was (a menu's pick) wants.
+    pub(super) fn focus_in_browse_overlay(&self, focus: FocusHandle, cx: &mut Context<Self>) {
+        let Some(open) = &self.browse_overlay else {
+            return;
+        };
+        let handle: AnyWindowHandle = open.handle.into();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| window.focus(&focus, cx));
+        });
+    }
+
     /// Runs `f` with the main window, as an action picked in the child
     /// window must: focus and pages live there.
     pub(super) fn in_main_window(
@@ -291,6 +308,7 @@ impl Shell {
                 .child(veil)
                 .children(popovers)
                 .children(self.browse_command_bar_layer(cx))
+                .children(self.browse_user_form_layer(cx))
                 .children(self.menu_layer(cx))
                 .into_any_element(),
         )
@@ -300,6 +318,7 @@ impl Shell {
     fn close_browse_overlay_content(&mut self, cx: &mut Context<Self>) {
         self.close_browse_page_popovers(cx);
         self.close_menu(cx);
+        self.drop_browse_user_form(cx);
         if self.command_bar.take().is_some() {
             self.invalidate_chrome(cx);
             cx.notify();

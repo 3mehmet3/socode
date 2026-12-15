@@ -84,6 +84,16 @@ pub(super) struct BrowseLive {
     pub(super) copilot_heard: HashMap<i64, gpui::Subscription>,
     /// What is open under the Copilot's context bar.
     pub(super) copilot_tray: super::browse_copilot::CopilotTray,
+    /// The rail draws a browser user's sidebar other than the one on
+    /// screen (`Shell::browse_sidebar_of`): the rows' fade-in is left alone.
+    pub(super) drawing_other_user: bool,
+    /// The user whose rows `rows_seen` holds: another user's rows come on
+    /// screen without fading in.
+    pub(super) rows_user: Option<usize>,
+    /// The New Browser User form, while open, and Browser's button on the
+    /// mode bar, which it opens over (`shell/browse_users.rs`).
+    pub(super) user_form: Option<super::browse_users::UserForm>,
+    pub(super) user_anchor: AnchorSlot,
 }
 
 /// Where things were drawn last, written by their elements while painting.

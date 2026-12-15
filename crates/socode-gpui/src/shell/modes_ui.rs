@@ -225,14 +225,17 @@ impl Shell {
     /// rail. The pill follows the rail as it slides.
     pub(super) fn mode_bar(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let shown = self.workspace.mode_bar.shown.clone();
-        let position = self.mode_position();
+        // Between two browser users the pill stays on Browser, and its
+        // colour goes from the one user's to the other's.
+        let position = self.mode_bar_position();
         let browser = self.browser_presence();
         let light = crate::theme::is_light();
-        let tint = self.workspace.browse.active_tint().highlight(light);
-        let pill_fill = match tint {
+        let pill_of = |tint: crate::modes::BrowseTint| match tint.highlight(light) {
             Some(tint) => mix(content(0.08), tint, browser),
             None => content(0.08),
         };
+        let (from_tint, to_tint, toward) = self.browse_tints_in_view();
+        let pill_fill = mix(pill_of(from_tint), pill_of(to_tint), toward);
         let count = shown.len().max(1) as f32;
         // The rail's row inset: 6 left, 8 right, the border and the bar's own.
         let rail = if self.workspace.classic_layout {
@@ -254,7 +257,13 @@ impl Shell {
             .max()
             .unwrap_or(0);
         let need = LABEL_MIN + longest.saturating_sub(7) as f32 * LABEL_CHAR;
-        let labels = !compact && slot >= need;
+        // Browser's button also holds its users' dots and the "+".
+        let users_width = if shown.contains(&AppMode::Browser) {
+            self.mode_bar_users_width(compact)
+        } else {
+            0.
+        };
+        let labels = !compact && slot >= need + users_width;
         let browser_on = self.browser_mode();
         let buttons = shown.iter().copied().enumerate().map(|(ix, mode)| {
             let on = presence(ix, position);
@@ -288,6 +297,13 @@ impl Shell {
                     d.min_w_0()
                         .overflow_hidden()
                         .child(div().min_w_0().truncate().child(mode.label()))
+                })
+                // Browser's users: a dot each, and the "+" for a new one
+                // (shell/browse_users.rs); the form opens over the button.
+                .when(mode == AppMode::Browser, |d| {
+                    d.group("mode-browser")
+                        .child(self.browse_live.user_anchor.probe())
+                        .children(self.mode_bar_users(compact, cx))
                 })
                 // A pinned plugin mode whose plugin is missing: greyed.
                 .when(crate::plugin_views::surfaces::unavailable(mode), |d| {
@@ -414,25 +430,36 @@ impl Shell {
         .size_full()
     }
 
-    /// The rail's body for each mode in view: one at rest, two sliding
-    /// side by side while it moves between them.
+    /// The rail's body for each stop in view (a mode, or Browser with one
+    /// of its users): one at rest, two sliding side by side while it moves
+    /// between them.
     pub(super) fn mode_slider(
         &mut self,
         width: f32,
-        mut body: impl FnMut(&mut Self, AppMode, &mut Context<Self>) -> AnyElement,
+        mut body: impl FnMut(&mut Self, crate::modes::Stop, &mut Context<Self>) -> AnyElement,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let position = self.mode_position();
-        let shown = self.workspace.mode_bar.shown.clone();
+        let stops = self.mode_stops();
+        let several = self.workspace.browse.user_count() > 1;
         let mut panels = Vec::new();
-        for (ix, mode) in shown.into_iter().enumerate() {
+        for (ix, stop) in stops.iter().enumerate() {
             let offset = (ix as f32 - position) * width;
             if offset.abs() >= width - 0.5 {
                 continue;
             }
-            let content = body(self, mode, cx);
+            let content = body(self, stop, cx);
+            // Two users' sidebars side by side: each its own ids (scroll
+            // places, hover), by the user's Space.
+            let id = match (stop.user.filter(|_| several))
+                .and_then(|user| self.workspace.browse.user(user))
+            {
+                Some(user) => format!("rail-user-{:?}", user.space),
+                None => format!("rail-mode-{}", stop.mode.id()),
+            };
             panels.push(
                 div()
+                    .id(SharedString::from(id))
                     .absolute()
                     .top_0()
                     .bottom_0()
@@ -543,7 +570,11 @@ impl Shell {
                             })),
                     ),
             )
-            .children(self.browse_media_card(cx))
+            .children(
+                (!self.browse_live.drawing_other_user)
+                    .then(|| self.browse_media_card(cx))
+                    .flatten(),
+            )
             .into_any_element()
     }
 
@@ -1404,6 +1435,11 @@ impl Shell {
         projects: &[super::modes::BrowseProject],
         cx: &mut Context<Self>,
     ) {
+        // Another user's sidebar, drawn beside the one on screen while the
+        // rail slides: its rows are not new.
+        if self.browse_live.drawing_other_user {
+            return;
+        }
         let mut now: std::collections::HashSet<IconTarget> = (today.iter())
             .map(|tab| IconTarget::Tab(tab.pane))
             .chain(
@@ -1419,6 +1455,12 @@ impl Shell {
             });
         }
         let live = &mut self.browse_live;
+        // Another user came on screen: its rows are not new either.
+        let user = self.workspace.browse.active_user();
+        if live.rows_user != Some(user) {
+            live.rows_user = Some(user);
+            live.rows_seen.clear();
+        }
         let at = std::time::Instant::now();
         live.fresh_rows
             .retain(|_, since| since.elapsed() < ROW_IN * 2);
@@ -1849,11 +1891,9 @@ impl Shell {
         if amount <= 0.001 {
             return None;
         }
-        let (top, bottom) = self
-            .workspace
-            .browse
-            .active_tint()
-            .wash(amount, crate::theme::is_light());
+        // Between two browser users, the one's colour gives way to the other's.
+        let (from, to, toward) = self.browse_tints_in_view();
+        let (top, bottom) = from.wash_toward(to, toward, amount, crate::theme::is_light());
         if top.a <= 0. && bottom.a <= 0. {
             return None;
         }

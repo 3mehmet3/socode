@@ -1466,6 +1466,180 @@ pub(crate) fn presence(index: usize, position: f32) -> f32 {
     (1. - (index as f32 - position).abs()).clamp(0., 1.)
 }
 
+// ---- Stops: the bar's modes, Browser once per browser user ----
+
+/// A place the rail rests at: a mode of the bar, and for Browser one of
+/// its users (docs/native/browser-dev.md, "Browser users").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stop {
+    pub mode: AppMode,
+    /// The browser user's index; `None` for every other mode.
+    pub user: Option<usize>,
+}
+
+/// The bar's modes laid out as the swipe's stops: Browser becomes one
+/// stop per user, in the users' order (`Dev, Browser·Personal,
+/// Browser·Work, Sprint`). With one user the stops are the bar's modes, so
+/// positions over the stops ([`Swipe`], [`ModeSlide`], [`presence`]) are
+/// the bar's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Stops {
+    stops: Vec<Stop>,
+    /// Each stop's place on the bar.
+    places: Vec<usize>,
+}
+
+impl Stops {
+    pub(crate) fn new(bar: &[AppMode], users: usize) -> Self {
+        let mut stops = Vec::new();
+        let mut places = Vec::new();
+        for (place, mode) in bar.iter().copied().enumerate() {
+            if mode == AppMode::Browser {
+                for user in 0..users.max(1) {
+                    stops.push(Stop {
+                        mode,
+                        user: Some(user),
+                    });
+                    places.push(place);
+                }
+            } else {
+                stops.push(Stop { mode, user: None });
+                places.push(place);
+            }
+        }
+        Self { stops, places }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.stops.len()
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<Stop> {
+        self.stops.get(index).copied()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = Stop> + '_ {
+        self.stops.iter().copied()
+    }
+
+    /// The stop of `mode`; for Browser, of user `user` (the last user's
+    /// when there is no such user).
+    pub(crate) fn index(&self, mode: AppMode, user: usize) -> Option<usize> {
+        if mode != AppMode::Browser {
+            return self.stops.iter().position(|stop| stop.mode == mode);
+        }
+        let users: Vec<usize> = (self.stops.iter().enumerate())
+            .filter(|(_, stop)| stop.mode == AppMode::Browser)
+            .map(|(ix, _)| ix)
+            .collect();
+        users.get(user).or(users.last()).copied()
+    }
+
+    /// The bar position a position over the stops comes to, for the mode
+    /// bar's pill: it stays on Browser between two of its users, and goes
+    /// on past either end as far as the stops do.
+    pub(crate) fn bar_place(&self, position: f32) -> f32 {
+        let Some(last) = self.stops.len().checked_sub(1) else {
+            return position;
+        };
+        let place = |ix: usize| self.places[ix] as f32;
+        if position <= 0. {
+            return place(0) + position;
+        }
+        if position >= last as f32 {
+            return place(last) + position - last as f32;
+        }
+        let below = position.floor() as usize;
+        let t = position - below as f32;
+        place(below) + (place(below + 1) - place(below)) * t
+    }
+
+    /// How far into Browser mode `position` is, 0 to 1.
+    pub(crate) fn browser(&self, position: f32) -> f32 {
+        (self.stops.iter().enumerate())
+            .filter(|(_, stop)| stop.mode == AppMode::Browser)
+            .map(|(ix, _)| presence(ix, position))
+            .sum::<f32>()
+            .min(1.)
+    }
+
+    /// The browser users whose colours `position` shows: the user of the
+    /// stop before it, the user of the stop after it, and how far it is
+    /// toward the second (0 to 1). One user twice beside another mode;
+    /// `None` away from Browser mode's stops.
+    pub(crate) fn users_between(&self, position: f32) -> Option<(usize, usize, f32)> {
+        let last = self.stops.len().checked_sub(1)?;
+        let position = position.clamp(0., last as f32);
+        let below = (position.floor() as usize).min(last);
+        let above = (below + 1).min(last);
+        let t = position - below as f32;
+        match (self.stops[below].user, self.stops[above].user) {
+            (Some(a), Some(b)) => Some((a, b, t)),
+            (Some(a), None) => Some((a, a, 0.)),
+            (None, Some(b)) => Some((b, b, 0.)),
+            (None, None) => None,
+        }
+    }
+
+    /// How much user `user`'s dot on the bar is filled at `position`, with
+    /// `active` the user on screen: the presence of its stop, and away from
+    /// Browser mode the user on screen's.
+    pub(crate) fn user_weight(&self, user: usize, active: usize, position: f32) -> f32 {
+        let own = self
+            .index(AppMode::Browser, user)
+            .filter(|ix| self.stops[*ix].user == Some(user))
+            .map_or(0., |ix| presence(ix, position));
+        let away = 1. - self.browser(position);
+        (own + if user == active { away } else { 0. }).clamp(0., 1.)
+    }
+}
+
+/// The next (`step` 1) or previous (-1) of `count` users from `from`,
+/// wrapping.
+pub(crate) fn step_user(from: usize, step: isize, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    (from as isize + step).rem_euclid(count as isize) as usize
+}
+
+/// Two colours over each other, each with its own alpha: what shows is
+/// either one alone where the other is clear, and between them a mix by
+/// their alphas. For two users' washes, the one leaving fading as the one
+/// coming fades in.
+fn blend(a: Hsla, b: Hsla) -> Hsla {
+    let total = a.a + b.a;
+    if total <= 0. {
+        return a;
+    }
+    let (ra, rb) = (gpui::Rgba::from(a), gpui::Rgba::from(b));
+    let mix = |x: f32, y: f32| (x * a.a + y * b.a) / total;
+    gpui::Rgba {
+        r: mix(ra.r, rb.r),
+        g: mix(ra.g, rb.g),
+        b: mix(ra.b, rb.b),
+        a: total.min(1.),
+    }
+    .into()
+}
+
+impl BrowseTint {
+    /// The wash between two users' colours, `t` of the way from `self` to
+    /// `to`, `amount` of the way into Browser mode.
+    pub(crate) fn wash_toward(
+        self,
+        to: BrowseTint,
+        t: f32,
+        amount: f32,
+        light: bool,
+    ) -> (Hsla, Hsla) {
+        let t = t.clamp(0., 1.);
+        let (a_top, a_bottom) = self.wash(amount * (1. - t), light);
+        let (b_top, b_bottom) = to.wash(amount * t, light);
+        (blend(a_top, b_top), blend(a_bottom, b_bottom))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1839,8 +2013,12 @@ mod tests {
     }
 
     fn swipe(steps: &[(f32, f32)], gap_ms: u64) -> Swipe {
+        swipe_from(0, steps, gap_ms)
+    }
+
+    fn swipe_from(from: usize, steps: &[(f32, f32)], gap_ms: u64) -> Swipe {
         let start = Instant::now();
-        let mut swipe = Swipe::new(0);
+        let mut swipe = Swipe::new(from);
         for (ix, (dx, dy)) in steps.iter().enumerate() {
             swipe.travel(*dx, *dy, start + Duration::from_millis(gap_ms * ix as u64));
         }
@@ -1876,6 +2054,154 @@ mod tests {
         let p = s.position(220., 2);
         assert!(p < 0. && p > -STRETCH, "{p}");
         assert_eq!(s.settle(220., 2), 0);
+    }
+
+    fn browser_stop(user: usize) -> Stop {
+        Stop {
+            mode: AppMode::Browser,
+            user: Some(user),
+        }
+    }
+
+    fn mode_stop(mode: AppMode) -> Stop {
+        Stop { mode, user: None }
+    }
+
+    #[test]
+    fn browser_takes_a_stop_per_user_in_their_order() {
+        let bar = [AppMode::Dev, AppMode::Browser, AppMode::Sprint];
+        let stops = Stops::new(&bar, 2);
+        assert_eq!(
+            stops.iter().collect::<Vec<_>>(),
+            vec![
+                mode_stop(AppMode::Dev),
+                browser_stop(0),
+                browser_stop(1),
+                mode_stop(AppMode::Sprint),
+            ]
+        );
+        assert_eq!(stops.index(AppMode::Dev, 1), Some(0));
+        assert_eq!(stops.index(AppMode::Browser, 0), Some(1));
+        assert_eq!(stops.index(AppMode::Browser, 1), Some(2));
+        // A user past the last: the last user's stop.
+        assert_eq!(stops.index(AppMode::Browser, 5), Some(2));
+        assert_eq!(stops.index(AppMode::Sprint, 0), Some(3));
+        assert_eq!(stops.index(AppMode::Sprint, 1), Some(3));
+        // Browser first on the bar.
+        let stops = Stops::new(&[AppMode::Browser, AppMode::Dev], 3);
+        assert_eq!(stops.len(), 4);
+        assert_eq!(stops.get(2), Some(browser_stop(2)));
+        assert_eq!(stops.get(3), Some(mode_stop(AppMode::Dev)));
+        // No Browser on the bar: no users' stops.
+        let stops = Stops::new(&[AppMode::Dev, AppMode::Sprint], 3);
+        assert_eq!(stops.len(), 2);
+        assert_eq!(stops.index(AppMode::Browser, 0), None);
+    }
+
+    #[test]
+    fn with_one_user_the_stops_are_the_bars_modes() {
+        let bar = [AppMode::Dev, AppMode::Browser, AppMode::Sprint];
+        let stops = Stops::new(&bar, 1);
+        assert_eq!(stops.len(), bar.len());
+        for (ix, mode) in bar.iter().enumerate() {
+            assert_eq!(stops.index(*mode, 0), Some(ix));
+        }
+        for position in [-0.1, 0., 0.3, 1., 1.5, 2., 2.1, 3.] {
+            assert_eq!(stops.bar_place(position), position);
+            assert_eq!(stops.browser(position), presence(1, position));
+        }
+        // The swipe and its settle are the same as over the modes.
+        let s = swipe(&[(-4., 0.5), (-10., 1.), (-30., 0.), (-40., 0.)], 30);
+        assert_eq!(s.settle(220., stops.len()), 1);
+        assert_eq!(stops.get(1), Some(browser_stop(0)));
+        // A user count of 0 (a model not normalized yet) is one user.
+        assert_eq!(Stops::new(&bar, 0), stops);
+    }
+
+    #[test]
+    fn the_pill_stays_on_browser_between_its_users() {
+        let bar = [AppMode::Dev, AppMode::Browser, AppMode::Sprint];
+        let stops = Stops::new(&bar, 3);
+        assert_eq!(stops.bar_place(0.), 0.);
+        assert_eq!(stops.bar_place(0.5), 0.5);
+        for position in [1., 1.5, 2., 2.7, 3.] {
+            assert_eq!(stops.bar_place(position), 1., "{position}");
+        }
+        assert_eq!(stops.bar_place(3.5), 1.5);
+        assert_eq!(stops.bar_place(4.), 2.);
+        // Past the ends, as far as the stops go.
+        assert_eq!(stops.bar_place(-0.1), -0.1);
+        assert!((stops.bar_place(4.1) - 2.1).abs() < 1e-5);
+        // An unpinned plugin mode sits one past the last stop.
+        assert_eq!(stops.bar_place(stops.len() as f32), bar.len() as f32);
+    }
+
+    #[test]
+    fn the_colour_moves_from_user_to_user() {
+        let bar = [AppMode::Dev, AppMode::Browser, AppMode::Sprint];
+        let stops = Stops::new(&bar, 2);
+        assert_eq!(stops.users_between(0.), Some((0, 0, 0.)));
+        assert_eq!(stops.browser(0.), 0.);
+        assert_eq!(stops.users_between(0.25), Some((0, 0, 0.)));
+        assert_eq!(stops.browser(0.25), 0.25);
+        assert_eq!(stops.users_between(1.), Some((0, 1, 0.)));
+        assert_eq!(stops.users_between(1.5), Some((0, 1, 0.5)));
+        assert_eq!(stops.browser(1.5), 1.);
+        assert_eq!(stops.users_between(2.5), Some((1, 1, 0.)));
+        assert_eq!(stops.browser(2.5), 0.5);
+        assert_eq!(stops.users_between(3.), None);
+        assert_eq!(Stops::new(&[AppMode::Dev], 2).users_between(0.), None);
+        // The dots: the stop's own, and away from Browser the user on screen's.
+        assert_eq!(stops.user_weight(1, 1, 0.), 1.);
+        assert_eq!(stops.user_weight(0, 1, 0.), 0.);
+        assert_eq!(stops.user_weight(0, 1, 0.5), 0.5);
+        assert_eq!(stops.user_weight(1, 1, 0.5), 0.5);
+        assert_eq!(stops.user_weight(0, 1, 1.75), 0.25);
+        assert_eq!(stops.user_weight(1, 1, 1.75), 0.75);
+        // Two users' washes cross over without a dip.
+        let (top, _) = BrowseTint::Violet.wash_toward(BrowseTint::Teal, 0.5, 1., false);
+        let (violet, _) = BrowseTint::Violet.wash(1., false);
+        assert!((top.a - violet.a).abs() < 1e-5);
+        let (graphite, _) = BrowseTint::Violet.wash_toward(BrowseTint::Graphite, 1., 1., false);
+        assert_eq!(graphite.a, 0.);
+        let (half, _) = BrowseTint::Violet.wash_toward(BrowseTint::Graphite, 0.5, 1., false);
+        assert!((half.a - violet.a / 2.).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_swipe_settles_across_users_and_steps_wrap() {
+        let bar = [AppMode::Dev, AppMode::Browser, AppMode::Sprint];
+        let stops = Stops::new(&bar, 2);
+        // From Dev, fingers to the left: the first user.
+        let s = swipe(&[(-4., 0.5), (-10., 1.), (-30., 0.), (-40., 0.)], 30);
+        assert_eq!(
+            stops.get(s.settle(220., stops.len())),
+            Some(browser_stop(0))
+        );
+        // From the first user on: the second.
+        let from_first = swipe_from(1, &[(-4., 0.5), (-10., 1.), (-30., 0.), (-40., 0.)], 30);
+        assert_eq!(
+            stops.get(from_first.settle(220., stops.len())),
+            Some(browser_stop(1))
+        );
+        // From Sprint, fingers to the right: the last user.
+        let from_sprint = swipe_from(3, &[(4., 0.5), (10., 1.), (30., 0.), (40., 0.)], 30);
+        assert_eq!(
+            stops.get(from_sprint.settle(220., stops.len())),
+            Some(browser_stop(1))
+        );
+        // A long drag from Dev passes both users to Sprint.
+        let mut steps = vec![(-10., 0.)];
+        steps.extend([(-20., 0.); 33]);
+        let long = swipe_from(0, &steps, 10);
+        assert_eq!(
+            stops.get(long.settle(220., stops.len())),
+            Some(mode_stop(AppMode::Sprint))
+        );
+        assert_eq!(step_user(0, 1, 3), 1);
+        assert_eq!(step_user(2, 1, 3), 0);
+        assert_eq!(step_user(0, -1, 3), 2);
+        assert_eq!(step_user(0, 1, 0), 0);
     }
 
     #[test]
