@@ -19,7 +19,9 @@ const COMPACT_DOT: f32 = 3.;
 const ADD_SLOT: f32 = 13.;
 const ROW_HEIGHT: f32 = 16.;
 /// The form's width and its colour swatches.
-const FORM_WIDTH: f32 = 264.;
+const FORM_WIDTH: f32 = 296.;
+/// The form's picture of the user: its initial on its colour.
+const PREVIEW: f32 = 36.;
 const SWATCH: f32 = 22.;
 /// The user card's height and its avatar.
 const CARD_HEIGHT: f32 = 40.;
@@ -257,12 +259,12 @@ impl Shell {
             cx.subscribe(&email, |this, _, _: &input::Submitted, cx| {
                 this.in_main_window(cx, |this, window, cx| this.create_browse_user(window, cx));
             }),
+            // The picture follows the name as it is typed.
             cx.subscribe(&input, |this, _, _: &input::Changed, cx| {
-                if let Some(form) = &mut this.browse_live.user_form
-                    && std::mem::take(&mut form.unnamed)
-                {
-                    cx.notify();
+                if let Some(form) = &mut this.browse_live.user_form {
+                    form.unnamed = false;
                 }
+                cx.notify();
             }),
         ];
         let focus = match edit {
@@ -283,6 +285,25 @@ impl Shell {
         self.focus_in_browse_overlay(focus, cx);
         self.invalidate_chrome(cx);
         cx.notify();
+    }
+
+    /// Tab in the form: from the name to the email and back (the email
+    /// form has the one field).
+    fn browse_user_form_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &self.browse_live.user_form else {
+            return;
+        };
+        if form.edit.is_some() {
+            return;
+        }
+        let name = form.input.read(cx).focus_handle(cx);
+        let email = form.email.read(cx).focus_handle(cx);
+        let next = if email.is_focused(window) {
+            name
+        } else {
+            email
+        };
+        window.focus(&next, cx);
     }
 
     pub(super) fn browse_user_form_open(&self) -> bool {
@@ -438,13 +459,90 @@ impl Shell {
         });
         let mut outline = crate::theme::accent_color();
         outline.a = 0.45;
+        // A labelled field: its name over it, a hint beside the name.
+        let field = |selector: &'static str,
+                     label: &'static str,
+                     hint: Option<&'static str>,
+                     input: AnyElement,
+                     invalid: bool| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(5.))
+                        .text_size(px(11.))
+                        .line_height(px(14.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(content(0.7))
+                                .child(label),
+                        )
+                        .children(hint.map(|hint| div().text_color(content(0.4)).child(hint))),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || selector.into())
+                        .h(px(32.))
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(8.))
+                        .bg(content(0.06))
+                        .border_1()
+                        .border_color(if invalid {
+                            crate::modal::danger(0.8)
+                        } else {
+                            outline
+                        })
+                        .text_size(px(13.))
+                        .text_color(content(1.))
+                        .child(input),
+                )
+        };
+        // The user as it will look: its initial on its colour.
+        let typed = form.input.read(cx).content.trim().to_string();
+        let preview_name = editing.clone().unwrap_or(typed);
+        let preview = div()
+            .debug_selector(|| "browse-user-form-avatar".into())
+            .size(px(PREVIEW))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(match form.edit {
+                Some(profile) => (self.workspace.browse.users().into_iter())
+                    .find(|user| user.profile == profile)
+                    .map_or(form.tint, |user| user.tint),
+                None => form.tint,
+            }
+            .swatch())
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(16.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(gpui::white())
+            .child(
+                div()
+                    .size(px(PREVIEW))
+                    .line_height(px(PREVIEW))
+                    .text_center()
+                    .child(if preview_name.is_empty() {
+                        "?".to_string()
+                    } else {
+                        user_initial(&preview_name)
+                    }),
+            );
         let card = div()
             .id("browse-user-form")
             .debug_selector(|| "browse-user-form".into())
-            .p(px(14.))
+            .p(px(16.))
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(14.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .capture_action(cx.listener(|this, _: &DismissMenu, _, cx| {
                 cx.stop_propagation();
@@ -452,79 +550,100 @@ impl Shell {
                     this.close_browse_user_form(window, cx)
                 });
             }))
-            // The child window has no Workspace keys: Esc is read here.
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.in_main_window(cx, |this, window, cx| {
-                        this.close_browse_user_form(window, cx)
-                    });
+            // The child window has no Workspace keys: Esc and Tab are read
+            // here.
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        cx.stop_propagation();
+                        this.in_main_window(cx, |this, window, cx| {
+                            this.close_browse_user_form(window, cx)
+                        });
+                    }
+                    "tab" => {
+                        cx.stop_propagation();
+                        this.browse_user_form_tab(window, cx);
+                    }
+                    _ => {}
                 }
             }))
             .child(
                 div()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(content(1.))
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .text_color(content(0.55))
-                    .child(note),
-            )
-            .when(editing.is_none(), |d| {
-                d.child(
-                    div()
-                        .debug_selector(|| "browse-user-name".into())
-                        .h(px(30.))
-                        .px(px(8.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(7.))
-                        .bg(content(0.06))
-                        .border_1()
-                        .border_color(if form.unnamed {
-                            crate::modal::danger(0.8)
-                        } else {
-                            outline
-                        })
-                        .text_size(px(13.))
-                        .text_color(content(1.))
-                        .child(form.input.clone()),
-                )
-            })
-            .child(
-                div()
-                    .debug_selector(|| "browse-user-email".into())
-                    .h(px(30.))
-                    .px(px(8.))
                     .flex()
                     .items_center()
-                    .rounded(px(7.))
-                    .bg(content(0.06))
-                    .border_1()
-                    .border_color(outline)
-                    .text_size(px(13.))
-                    .text_color(content(1.))
-                    .child(form.email.clone()),
+                    .gap(px(12.))
+                    .child(preview)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .line_height(px(18.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(content(1.))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .text_color(content(0.55))
+                                    .child(note),
+                            ),
+                    ),
             )
+            .when(editing.is_none(), |d| {
+                d.child(field(
+                    "browse-user-name",
+                    "Name",
+                    None,
+                    form.input.clone().into_any_element(),
+                    form.unnamed,
+                ))
+            })
             .when(form.unnamed, |d| {
                 d.child(
                     div()
-                        .text_size(px(12.))
+                        .mt(px(-8.))
+                        .text_size(px(11.))
                         .text_color(crate::modal::danger(1.))
                         .child("A user needs a name."),
                 )
             })
+            .child(field(
+                "browse-user-email",
+                "Email",
+                editing.is_none().then_some("optional, to sign in with"),
+                form.email.clone().into_any_element(),
+                false,
+            ))
             .when(editing.is_none(), |d| {
-                d.child(div().flex().justify_between().children(swatches))
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .line_height(px(14.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(content(0.7))
+                                .child("Color"),
+                        )
+                        .child(div().flex().justify_between().children(swatches)),
+                )
             })
             .child(
                 div()
-                    .mt(px(4.))
+                    .pt(px(12.))
+                    .border_t_1()
+                    .border_color(content(0.08))
                     .flex()
                     .justify_end()
                     .gap(px(8.))

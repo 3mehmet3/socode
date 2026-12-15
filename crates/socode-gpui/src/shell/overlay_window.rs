@@ -42,8 +42,24 @@ impl Render for OverlayRoot {
                 .entry(page.entity_id())
                 .or_insert_with(|| cx.observe(page, |_, _, cx| cx.notify()));
         }
+        // Where the main window is from here: the content is laid out in
+        // its frame, and AppKit may have kept this window elsewhere (below
+        // the menu bar, over a full screen parent).
+        let main = (shell.as_ref()).and_then(|shell| shell.read(cx).browse_overlay_main_bounds());
+        let shift = main.map(|main| main.origin - window.bounds().origin);
         let drawn = shell.and_then(|shell| {
             shell.update(cx, |shell, cx| shell.browse_overlay_content(window, cx))
+        });
+        let drawn = drawn.map(|drawn| match (main, shift) {
+            (Some(main), Some(shift)) if shift != gpui::Point::default() => div()
+                .absolute()
+                .left(shift.x)
+                .top(shift.y)
+                .w(main.size.width)
+                .h(main.size.height)
+                .child(drawn)
+                .into_any_element(),
+            _ => drawn,
         });
         let weak = self.shell.clone();
         div()
@@ -78,6 +94,11 @@ pub(super) struct BrowseOverlay {
 }
 
 impl Shell {
+    /// The main window's frame when the child window opened.
+    fn browse_overlay_main_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.browse_overlay.as_ref().map(|open| open.bounds)
+    }
+
     /// Browser mode's overlays draw in the child window (not in tests).
     fn browse_overlay_available(&self) -> bool {
         !cfg!(test) && cfg!(target_os = "macos") && self.browser_mode()
@@ -366,6 +387,11 @@ pub(super) fn attach_child(parent: usize, child: &Window) {
         let _: () = msg_send![child, setMovableByWindowBackground: Bool::NO];
         // NSWindowAbove
         let _: () = msg_send![parent, addChildWindow: child, ordered: 1isize];
+        // Exactly over the parent. Placed as a new window, AppKit keeps the
+        // child below the menu bar, which a full screen parent covers: its
+        // menus and forms then drew a menu bar's height too low.
+        let frame: objc2_foundation::NSRect = msg_send![parent, frame];
+        let _: () = msg_send![child, setFrame: frame, display: Bool::YES];
     }
 }
 
