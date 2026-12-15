@@ -927,6 +927,9 @@ impl Shell {
 
     fn browse_users_changed(&mut self, cx: &mut Context<Self>) {
         self.persist(cx);
+        // Settings' Users list follows changes made elsewhere (the rail's
+        // New User form, ⌃⌥ keys).
+        self.sync_settings(cx);
         self.invalidate_chrome(cx);
         cx.notify();
     }
