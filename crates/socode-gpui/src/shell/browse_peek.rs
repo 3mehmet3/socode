@@ -363,12 +363,12 @@ impl Shell {
             .browse_tab(pane, cx)
             .map(|tab| tab.url)
             .unwrap_or_default();
-        // The model's new tab takes Peek's pane: its page lives on.
-        let tab = self
-            .workspace
-            .browse
-            .model
-            .new_tab(url, crate::modes::now());
+        // The model's new tab takes Peek's pane: its page lives on, in the
+        // profile of the user of the tab it opened over.
+        let user = self.workspace.browse.user_of(source);
+        let tab = crate::modes::in_user(&mut self.workspace.browse.model, user, |model| {
+            model.new_tab(url, crate::modes::now())
+        });
         self.workspace.browse.panes.insert(tab.get(), pane);
         self.browse_reconcile(cx);
         if split {

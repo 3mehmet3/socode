@@ -13,7 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime};
 
 use socode_browser::folders::{FolderId, PinnedItem};
-use socode_browser::{Browser, Section, SpaceId, Tab, TabId, favorites::MAX_FAVORITES};
+use socode_browser::{
+    Browser, Section, SpaceId, Tab, TabId, UserProfileId, favorites::MAX_FAVORITES,
+};
 
 use gpui::{Hsla, hsla};
 use serde::{Deserialize, Serialize};
@@ -264,6 +266,12 @@ impl BrowseTint {
             hsla(h, s, 0.68, 0.2)
         })
     }
+}
+
+/// A colour as a Space's hue in degrees, which the model keeps; Graphite
+/// has none.
+fn tint_hue(tint: BrowseTint) -> f32 {
+    tint.hue().map_or(0., |(hue, _)| hue * 360.)
 }
 
 /// Where a tab of the user's own sits in the sidebar.
@@ -536,19 +544,143 @@ impl Default for CopilotState {
     }
 }
 
+/// A browser user (docs/native/browser-dev.md, "Browser users"), as
+/// Chrome's profiles: a Space of the model bound to a user profile of its
+/// own, with its tabs, favourites, name and colour. The model's default
+/// profile is the first user: Browser mode as it was before users, whose
+/// data stays where it always was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BrowseUser {
+    /// The user's place in the order: what the user calls of
+    /// [`BrowseState`] take.
+    pub index: usize,
+    pub name: String,
+    pub tint: BrowseTint,
+    /// The user's Space in the model.
+    pub space: SpaceId,
+    /// The user's profile: it never changes, whatever the name or place.
+    pub profile: UserProfileId,
+    /// What names the user's data on disk (`user-profile-<n>`); `None` for
+    /// the default profile, Chromium's own default.
+    pub storage_key: Option<String>,
+}
+
+/// Why a change to the browser users did not happen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BrowseUserError {
+    /// No user at that index.
+    Unknown,
+    /// A user needs a name.
+    EmptyName,
+    /// The last user stays.
+    LastUser,
+    /// The default profile's user stays: its data is Chromium's default.
+    DefaultUser,
+}
+
+/// The engine profile a user profile's pages browse with: Chromium's
+/// default for the default profile, else one of its own named by its
+/// storage key (`Browser/Profiles/user-profile-<n>`).
+pub(crate) fn user_engine_profile(profile: UserProfileId) -> crate::browser::Profile {
+    match profile.storage_key() {
+        Some(key) => crate::browser::Profile::Isolated(key),
+        None => crate::browser::Profile::Default,
+    }
+}
+
+/// Runs `edit` with user `user`'s Space as the model's active one (the
+/// model's tab edits work in its active Space), then puts back the user on
+/// screen. `None`: the user on screen. Not for edits that choose the Space
+/// on screen themselves (a restore from the archive, undo).
+pub(crate) fn in_user<R>(
+    model: &mut Browser,
+    user: Option<usize>,
+    edit: impl FnOnce(&mut Browser) -> R,
+) -> R {
+    let shown = model.active_space;
+    if let Some(user) = user {
+        model.switch_space(user);
+    }
+    let result = edit(model);
+    model.switch_space(shown);
+    result
+}
+
+/// Removes what deleted browser users kept under the data folder `data`:
+/// their Chromium profile (`Browser/Profiles/<key>/`), history and
+/// password vault (`Browser History/<key>.db*`, `Browser Passwords/<key>.db*`)
+/// and extension data (`Browser Extensions/Data/<key>/`). Run at startup,
+/// before Chromium or a store could hold any of it open; `keys` are the
+/// model's retired storage keys, and nothing but a `user-profile-<n>` key
+/// is ever touched, so the default profile's data never is. Returns what
+/// was removed.
+pub(crate) fn remove_retired_user_data(
+    data: &std::path::Path,
+    keys: &[String],
+) -> Vec<std::path::PathBuf> {
+    fn user_key(key: &str) -> bool {
+        key.strip_prefix("user-profile-")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }
+    let mut removed = Vec::new();
+    for key in keys.iter().filter(|key| user_key(key)) {
+        let dirs = [
+            data.join("Browser").join("Profiles").join(key),
+            data.join("Browser Extensions").join("Data").join(key),
+        ];
+        let mut paths: Vec<std::path::PathBuf> = dirs.into_iter().filter(|d| d.is_dir()).collect();
+        let file = format!("{key}.db");
+        for folder in ["Browser History", "Browser Passwords"] {
+            let Ok(entries) = std::fs::read_dir(data.join(folder)) else {
+                continue;
+            };
+            // The database and its companions (`-wal`, `-shm`, `-journal`).
+            paths.extend(entries.flatten().map(|e| e.path()).filter(|path| {
+                (path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .is_some_and(|n| n == file || n.starts_with(&format!("{file}-")))
+            }));
+        }
+        for path in paths {
+            let gone = if path.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            match gone {
+                Ok(()) => removed.push(path),
+                Err(e) => eprintln!(
+                    "Cannot remove a deleted browser user's {}: {e}",
+                    path.display()
+                ),
+            }
+        }
+    }
+    removed
+}
+
 /// What Browser mode keeps: the model of the user's own tabs (favourites,
 /// pinned tabs in folders, Today, the archive and undo; `socode_browser`),
 /// the browser pane each of its tabs shows in, and the page on screen.
+///
+/// The model has a Space per browser user ([`BrowseUser`]); the sidebar
+/// shows the active Space's, and every user's tabs keep their panes, so
+/// switching users reloads nothing.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct BrowseState {
-    /// The tabs' model, with one Space.
+    /// The tabs' model, with a Space per browser user.
     pub model: Browser,
-    /// The browser pane of each model tab, by the tab's id.
+    /// The browser pane of each model tab, of every user, by the tab's id.
     pub panes: BTreeMap<u64, i64>,
     /// The page on screen: one of the model's tabs, or a project's page.
     pub active: Option<i64>,
+    /// The first user's colour (the default profile's), as saved before
+    /// users; the others' are in `user_tints`. Read and set the colour on
+    /// screen with [`Self::active_tint`] and [`Self::set_active_tint`].
     pub tint: BrowseTint,
+    /// The colour of each user but the default profile's, by profile.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    user_tints: BTreeMap<UserProfileId, BrowseTint>,
     /// Projects whose pages the sidebar folds away, by path key.
     pub folded: BTreeSet<String>,
     /// Projects' pages in the order the user dragged them into; pages not
@@ -755,6 +887,257 @@ impl BrowseState {
     pub(crate) fn parent_folder(&self, pane: i64) -> Option<u64> {
         let tab = self.tab_of(pane)?;
         self.model.folder_ancestors(tab).last().map(|f| f.get())
+    }
+
+    // ---- Users ----
+
+    /// The browser users, in their order: one per Space of the model.
+    pub(crate) fn users(&self) -> Vec<BrowseUser> {
+        (0..self.model.spaces.len())
+            .filter_map(|index| self.user(index))
+            .collect()
+    }
+
+    /// The user at `index` of the order.
+    pub(crate) fn user(&self, index: usize) -> Option<BrowseUser> {
+        let space = self.model.spaces.get(index)?;
+        let profile = space.user_profile_id;
+        let name = (self.model.user_profile(profile))
+            .map_or_else(|| space.name.clone(), |p| p.name().to_owned());
+        Some(BrowseUser {
+            index,
+            name,
+            tint: self.profile_tint(profile),
+            space: space.id,
+            profile,
+            storage_key: profile.storage_key(),
+        })
+    }
+
+    pub(crate) fn user_count(&self) -> usize {
+        self.model.spaces.len()
+    }
+
+    /// The index of the user on screen: the model's active Space.
+    pub(crate) fn active_user(&self) -> usize {
+        self.model.active_space
+    }
+
+    /// The index of the default profile's user: the first user, whose
+    /// pages browse with Chromium's default profile, as project pages do.
+    pub(crate) fn default_user(&self) -> Option<usize> {
+        let default = self.model.default_user_profile_id();
+        (self.model.spaces.iter()).position(|space| space.user_profile_id == default)
+    }
+
+    /// The colour of the user on screen, which the sidebar and the frame
+    /// around the page take.
+    pub(crate) fn active_tint(&self) -> BrowseTint {
+        self.profile_tint(self.model.active_user_profile_id())
+    }
+
+    /// The user on screen takes `tint`.
+    pub(crate) fn set_active_tint(&mut self, tint: BrowseTint) {
+        let _ = self.set_user_tint(self.active_user(), tint);
+    }
+
+    fn profile_tint(&self, profile: UserProfileId) -> BrowseTint {
+        if profile == self.model.default_user_profile_id() {
+            self.tint
+        } else {
+            self.user_tints.get(&profile).copied().unwrap_or_default()
+        }
+    }
+
+    /// The user at `index` takes `tint`.
+    pub(crate) fn set_user_tint(
+        &mut self,
+        index: usize,
+        tint: BrowseTint,
+    ) -> Result<(), BrowseUserError> {
+        let space = (self.model.spaces.get_mut(index)).ok_or(BrowseUserError::Unknown)?;
+        space.hue = tint_hue(tint);
+        let profile = space.user_profile_id;
+        if profile == self.model.default_user_profile_id() {
+            self.tint = tint;
+        } else {
+            self.user_tints.insert(profile, tint);
+        }
+        Ok(())
+    }
+
+    /// The user at `index` comes on screen, with the page it showed last
+    /// (none when it has none: the caller picks one). The other users'
+    /// pages stay as they are. The selection, made among the sidebar's
+    /// rows, is dropped; the shell closes Peek
+    /// (`Shell::browse_switch_user`).
+    pub(crate) fn switch_user(&mut self, index: usize) -> Result<(), BrowseUserError> {
+        if index >= self.model.spaces.len() {
+            return Err(BrowseUserError::Unknown);
+        }
+        if index == self.model.active_space {
+            return Ok(());
+        }
+        self.model.switch_space(index);
+        self.selection.clear();
+        self.active = (self.model.active_tab()).and_then(|tab| self.pane_of(tab.id));
+        Ok(())
+    }
+
+    /// A new user, with a profile of its own and no tabs, at the end of
+    /// the order. Returns its index; the user on screen stays.
+    pub(crate) fn add_user(
+        &mut self,
+        name: &str,
+        tint: BrowseTint,
+    ) -> Result<usize, BrowseUserError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(BrowseUserError::EmptyName);
+        }
+        let profile =
+            (self.model.create_user_profile(name)).map_err(|_| BrowseUserError::EmptyName)?;
+        self.model.add_space(name, tint_hue(tint));
+        let index = self.model.spaces.len() - 1;
+        self.model.spaces[index].user_profile_id = profile;
+        self.user_tints.insert(profile, tint);
+        Ok(index)
+    }
+
+    /// The user at `index` takes the name `name` (its profile and Space
+    /// both); nothing moves on disk.
+    pub(crate) fn rename_user(&mut self, index: usize, name: &str) -> Result<(), BrowseUserError> {
+        let space = self
+            .model
+            .spaces
+            .get(index)
+            .ok_or(BrowseUserError::Unknown)?;
+        let (id, profile) = (space.id, space.user_profile_id);
+        (self.model.rename_user_profile(profile, name)).map_err(|_| BrowseUserError::EmptyName)?;
+        self.model.rename_space(id, name);
+        Ok(())
+    }
+
+    /// The user at `index` moves to `to` in the order; the user on screen
+    /// stays on screen.
+    pub(crate) fn move_user(&mut self, index: usize, to: usize) -> Result<(), BrowseUserError> {
+        let count = self.model.spaces.len();
+        if index >= count || to >= count {
+            return Err(BrowseUserError::Unknown);
+        }
+        let id = self.model.spaces[index].id;
+        self.model.move_space(id, to);
+        Ok(())
+    }
+
+    /// Deletes the user at `index`: its Space with its tabs, its archived
+    /// tabs, its favourites and its profile. Never the last user nor the
+    /// default profile's. When it was on screen, the user that takes its
+    /// place comes on screen. Returns the storage key whose data on disk
+    /// goes at the next start ([`remove_retired_user_data`]); the model
+    /// keeps it among its retired profiles, saved with the workspace. The
+    /// shell closes the user's panes (`browse_reconcile`).
+    pub(crate) fn remove_user(&mut self, index: usize) -> Result<Option<String>, BrowseUserError> {
+        let count = self.model.spaces.len();
+        let space = self
+            .model
+            .spaces
+            .get(index)
+            .ok_or(BrowseUserError::Unknown)?;
+        if count <= 1 {
+            return Err(BrowseUserError::LastUser);
+        }
+        let profile = space.user_profile_id;
+        if profile == self.model.default_user_profile_id() {
+            return Err(BrowseUserError::DefaultUser);
+        }
+        let shown = self.model.active_space;
+        self.model.spaces.remove(index);
+        self.model.active_space = if shown > index {
+            shown - 1
+        } else {
+            shown.min(self.model.spaces.len() - 1)
+        };
+        // Another Space of the same profile (none the users make) keeps it.
+        let shared = (self.model.spaces.iter()).any(|space| space.user_profile_id == profile);
+        let key = if shared {
+            self.model.clear_sidebar_history();
+            None
+        } else {
+            self.model
+                .archive
+                .retain(|entry| entry.user_profile_id != profile);
+            self.user_tints.remove(&profile);
+            // Also forgets the sidebar's undo, which may name the Space.
+            (self.model.delete_user_profile(profile)).map_err(|_| BrowseUserError::Unknown)?;
+            profile.storage_key()
+        };
+        if shown == index {
+            self.selection.clear();
+            self.active = (self.model.active_tab()).and_then(|tab| self.pane_of(tab.id));
+        }
+        Ok(key)
+    }
+
+    /// The storage keys of deleted users whose data on disk goes at the
+    /// next start ([`remove_retired_user_data`]).
+    pub(crate) fn retired_storage_keys(&self) -> Vec<String> {
+        self.model.retired_profile_storage_keys()
+    }
+
+    /// The index of the user whose tab `pane` shows (Peek's page: the
+    /// tab it opened over's); `None` for any other page.
+    pub(crate) fn user_of(&self, pane: i64) -> Option<usize> {
+        if let Some((peek, source)) = self.peek
+            && peek == pane
+        {
+            return self.user_of(source);
+        }
+        self.user_of_tab(self.tab_of(pane)?)
+    }
+
+    fn user_of_tab(&self, tab: TabId) -> Option<usize> {
+        let spaces = &self.model.spaces;
+        if let Some(index) = (spaces.iter())
+            .position(|space| space.pinned.iter().chain(&space.today).any(|t| t.id == tab))
+        {
+            return Some(index);
+        }
+        // A favourite: its profile's Space, the one on screen first.
+        let profile = self.model.user_profile_id_for_tab(tab)?;
+        let shown = self.model.active_space;
+        if spaces
+            .get(shown)
+            .is_some_and(|s| s.user_profile_id == profile)
+        {
+            return Some(shown);
+        }
+        spaces.iter().position(|s| s.user_profile_id == profile)
+    }
+
+    /// The engine profile the page of `pane` browses with when it is one
+    /// of Browser mode's: its user's ([`user_engine_profile`]); Peek's,
+    /// the tab it opened over's; a Little window's, the default one.
+    /// `None` for any other page.
+    pub(crate) fn pane_profile(&self, pane: i64) -> Option<crate::browser::Profile> {
+        if self.little.contains(&pane) || self.tabs.contains(&pane) {
+            return Some(crate::browser::Profile::Default);
+        }
+        if let Some((peek, source)) = self.peek
+            && peek == pane
+        {
+            return self.pane_profile(source);
+        }
+        let profile = self.model.user_profile_id_for_tab(self.tab_of(pane)?)?;
+        Some(user_engine_profile(profile))
+    }
+
+    /// The tab ⇧⌘T brings back: the user on screen's last archived.
+    pub(crate) fn last_archived(&self) -> Option<TabId> {
+        let profile = self.model.active_user_profile_id();
+        (self.model.archive.iter().rev())
+            .find(|entry| entry.user_profile_id == profile)
+            .map(|entry| entry.tab.id)
     }
 
     // ---- Keeping it whole ----
@@ -1211,6 +1594,248 @@ mod tests {
         again.normalize(|pane| pane != -1, url);
         assert!(!again.owns(-1));
         assert_eq!(again.model.space().today.len(), 2);
+    }
+
+    /// A state with a tab on pane `pane` of the user on screen.
+    fn with_tab(state: &mut BrowseState, url: &str, pane: i64) -> TabId {
+        let tab = state.model.new_tab(url, now());
+        state.panes.insert(tab.get(), pane);
+        state.active = Some(pane);
+        tab
+    }
+
+    #[test]
+    fn a_save_from_before_users_reads_as_the_first_user_unchanged() {
+        let mut state = BrowseState {
+            tint: BrowseTint::Teal,
+            ..Default::default()
+        };
+        with_tab(&mut state, "https://a.test/", -3);
+        with_tab(&mut state, "https://b.test/", -4);
+        let json = serde_json::to_string(&state).unwrap();
+        // With one user nothing new is saved: a save reads as before.
+        let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(saved.get("user_tints").is_none(), "{json}");
+        let back = serde_json::from_str::<BrowseState>(&json).unwrap();
+        let users = back.users();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].index, 0);
+        assert_eq!(users[0].tint, BrowseTint::Teal);
+        assert_eq!(users[0].storage_key, None, "the default profile's data");
+        assert_eq!(back.active_user(), 0);
+        assert_eq!(back.default_user(), Some(0));
+        assert_eq!(back.active_tint(), BrowseTint::Teal);
+        assert_eq!(back.today(), vec![-4, -3]);
+        assert_eq!(back.user_of(-3), Some(0));
+        assert_eq!(
+            back.pane_profile(-3),
+            Some(crate::browser::Profile::Default)
+        );
+        assert_eq!(back.pane_profile(-99), None, "not Browser mode's");
+        assert!(back.retired_storage_keys().is_empty());
+    }
+
+    #[test]
+    fn users_are_added_switched_renamed_moved_and_removed() {
+        let mut state = BrowseState::default();
+        let a = with_tab(&mut state, "https://a.test/", -1);
+        let work = state.add_user("  Work ", BrowseTint::Blue).unwrap();
+        assert_eq!(work, 1);
+        assert_eq!(state.active_user(), 0, "adding switches nothing");
+        assert_eq!(
+            state.add_user(" ", BrowseTint::Blue),
+            Err(BrowseUserError::EmptyName)
+        );
+        let user = state.user(work).unwrap();
+        assert_eq!(user.name, "Work");
+        assert_eq!(user.storage_key.as_deref(), Some("user-profile-2"));
+        assert_ne!(user.profile, state.user(0).unwrap().profile);
+
+        // Each user has its own tabs; the other's keep their panes.
+        state.switch_user(work).unwrap();
+        assert_eq!(state.active, None, "Work has no tab yet");
+        assert!(state.today().is_empty());
+        assert_eq!(state.active_tint(), BrowseTint::Blue);
+        let w = with_tab(&mut state, "https://w.test/", -2);
+        state.model.favorite_tab(w);
+        assert_eq!(state.favorite_panes(), vec![-2]);
+        assert!(state.owns(-1) && state.owns(-2));
+        assert_eq!(state.user_of(-1), Some(0));
+        assert_eq!(state.user_of(-2), Some(work));
+        assert_eq!(state.section(-1), None, "not on screen");
+        assert_eq!(
+            state.pane_profile(-2),
+            Some(crate::browser::Profile::Isolated("user-profile-2".into()))
+        );
+        assert_eq!(
+            state.pane_profile(-1),
+            Some(crate::browser::Profile::Default)
+        );
+        state.switch_user(0).unwrap();
+        assert_eq!(state.active, Some(-1), "the page it showed last");
+        assert_eq!(state.today(), vec![-1]);
+        assert!(state.favorite_panes().is_empty());
+        state.switch_user(work).unwrap();
+        assert_eq!(state.active, Some(-2));
+        assert_eq!(state.switch_user(7), Err(BrowseUserError::Unknown));
+
+        state.rename_user(work, "Office").unwrap();
+        assert_eq!(state.user(work).unwrap().name, "Office");
+        assert_eq!(state.rename_user(work, ""), Err(BrowseUserError::EmptyName));
+        let personal = state.add_user("Personal", BrowseTint::Rose).unwrap();
+        state.move_user(personal, 1).unwrap();
+        let names: Vec<String> = state.users().into_iter().map(|u| u.name).collect();
+        assert_eq!(names, ["Default", "Personal", "Office"]);
+        assert_eq!(state.active_user(), 2, "Office stays on screen");
+        assert_eq!(state.move_user(0, 3), Err(BrowseUserError::Unknown));
+
+        // ⇧⌘T brings back the user on screen's tabs only.
+        let today = with_tab(&mut state, "https://t.test/", -5);
+        state.model.close_tab(today, now());
+        assert_eq!(state.last_archived(), Some(today));
+        state.switch_user(0).unwrap();
+        assert_eq!(state.last_archived(), None);
+        state.model.close_tab(a, now());
+        assert_eq!(state.last_archived(), Some(a));
+
+        // Deleting: never the first user; the user's data goes.
+        assert_eq!(state.remove_user(0), Err(BrowseUserError::DefaultUser));
+        assert_eq!(state.remove_user(9), Err(BrowseUserError::Unknown));
+        state.switch_user(2).unwrap();
+        assert_eq!(state.remove_user(2), Ok(Some("user-profile-2".into())));
+        assert_eq!(state.user_count(), 2);
+        assert_eq!(state.active_user(), 1, "the user before it comes on screen");
+        assert_eq!(state.user(1).unwrap().name, "Personal");
+        assert!(!state.model.all_tabs().any(|t| t.id == w || t.id == today));
+        assert!(state.model.archive.iter().all(|e| e.tab.id != today));
+        assert_eq!(
+            state.model.archive.len(),
+            1,
+            "the first user's archive stays"
+        );
+        assert_eq!(state.active, None);
+        assert_eq!(state.retired_storage_keys(), ["user-profile-2"]);
+        // Saved, the deletion still waits for the next start.
+        let json = serde_json::to_string(&state).unwrap();
+        let mut back = serde_json::from_str::<BrowseState>(&json).unwrap();
+        assert_eq!(back.retired_storage_keys(), ["user-profile-2"]);
+        back.normalize(|_| true, |_| None);
+        assert!(!back.owns(-2), "its panes are forgotten");
+        // A new user never takes a deleted one's storage.
+        let next = back.add_user("New", BrowseTint::Green).unwrap();
+        assert_eq!(
+            back.user(next).unwrap().storage_key.as_deref(),
+            Some("user-profile-4")
+        );
+    }
+
+    #[test]
+    fn the_last_user_is_never_removed() {
+        let mut state = BrowseState::default();
+        assert_eq!(state.remove_user(0), Err(BrowseUserError::LastUser));
+        assert_eq!(state.user_count(), 1);
+    }
+
+    #[test]
+    fn each_users_colour_reads_back() {
+        let mut state = BrowseState::default();
+        let work = state.add_user("Work", BrowseTint::Amber).unwrap();
+        let home = state.add_user("Home", BrowseTint::Green).unwrap();
+        state.set_user_tint(0, BrowseTint::Rose).unwrap();
+        state.set_user_tint(home, BrowseTint::Graphite).unwrap();
+        assert_eq!(
+            state.set_user_tint(5, BrowseTint::Blue),
+            Err(BrowseUserError::Unknown)
+        );
+        state.switch_user(work).unwrap();
+        state.set_active_tint(BrowseTint::Teal);
+        let json = serde_json::to_string(&state).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
+        // The first user's colour stays where it always was.
+        assert_eq!(saved["tint"], "rose");
+        let back = serde_json::from_str::<BrowseState>(&json).unwrap();
+        let tints: Vec<BrowseTint> = back.users().into_iter().map(|u| u.tint).collect();
+        assert_eq!(
+            tints,
+            [BrowseTint::Rose, BrowseTint::Teal, BrowseTint::Graphite]
+        );
+        assert_eq!(back.active_tint(), BrowseTint::Teal);
+    }
+
+    #[test]
+    fn an_edit_in_another_users_space_keeps_the_one_on_screen() {
+        let mut state = BrowseState::default();
+        let work = state.add_user("Work", BrowseTint::Blue).unwrap();
+        let tab = in_user(&mut state.model, Some(work), |model| {
+            model.new_tab("https://w.test/", now())
+        });
+        state.panes.insert(tab.get(), -7);
+        assert_eq!(state.active_user(), 0);
+        assert_eq!(state.user_of(-7), Some(work));
+        assert!(state.today().is_empty());
+        let user = state.user_of(-7);
+        let closed = in_user(&mut state.model, user, |model| model.close_tab(tab, now()));
+        assert_eq!(closed, Some(socode_browser::Closed::Archived));
+        assert_eq!(state.active_user(), 0);
+        // Peek's page browses as the tab it opened over.
+        state.peek = Some((-8, -7));
+        let _ = in_user(&mut state.model, Some(work), |model| {
+            model.restore_archived(tab, now())
+        });
+        assert_eq!(state.user_of(-8), Some(work));
+        assert_eq!(
+            state.pane_profile(-8),
+            Some(crate::browser::Profile::Isolated("user-profile-2".into()))
+        );
+        state.little.push(-9);
+        assert_eq!(
+            state.pane_profile(-9),
+            Some(crate::browser::Profile::Default)
+        );
+    }
+
+    #[test]
+    fn a_deleted_users_files_go_and_nobody_elses() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let touch = |path: &str| {
+            let path = data.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        };
+        for key in ["user-profile-2", "user-profile-12", "default"] {
+            touch(&format!("Browser/Profiles/{key}/Cookies"));
+            touch(&format!("Browser History/{key}.db"));
+            touch(&format!("Browser History/{key}.db-wal"));
+            touch(&format!("Browser Passwords/{key}.db"));
+            touch(&format!("Browser Extensions/Data/{key}/ext/state"));
+        }
+        let keys = ["user-profile-2", "default", "../Browser", "user-profile-"].map(String::from);
+        let removed = remove_retired_user_data(data, &keys);
+        assert_eq!(removed.len(), 5, "{removed:?}");
+        for gone in [
+            "Browser/Profiles/user-profile-2",
+            "Browser History/user-profile-2.db",
+            "Browser History/user-profile-2.db-wal",
+            "Browser Passwords/user-profile-2.db",
+            "Browser Extensions/Data/user-profile-2",
+        ] {
+            assert!(!data.join(gone).exists(), "{gone}");
+        }
+        for kept in ["user-profile-12", "default"] {
+            assert!(
+                data.join(format!("Browser/Profiles/{kept}/Cookies"))
+                    .exists()
+            );
+            assert!(data.join(format!("Browser History/{kept}.db")).exists());
+            assert!(data.join(format!("Browser Passwords/{kept}.db")).exists());
+            assert!(
+                data.join(format!("Browser Extensions/Data/{kept}"))
+                    .exists()
+            );
+        }
+        // Done once, there is nothing left to do.
+        assert!(remove_retired_user_data(data, &keys).is_empty());
     }
 
     fn swipe(steps: &[(f32, f32)], gap_ms: u64) -> Swipe {

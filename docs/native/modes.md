@@ -334,13 +334,16 @@ makes a rule. The Command Bar's **Link Routing…** opens the page.
 ### The model and the archive
 
 The sidebar's tabs live in the SOCode browser model (`crates/socode-browser`):
-`BrowseState::model`, with one Space.
-Each model tab shows in a browser pane (`BrowseState::panes`);
+`BrowseState::model`, with a Space per browser user (docs/native/browser-dev.md;
+an older save has one Space, the first user). The sidebar shows the Space on
+screen (`BrowseState::active_user`).
+Each model tab, of every user, shows in a browser pane (`BrowseState::panes`);
 `Shell::browse_reconcile` makes panes for tabs that came and closes those of
-tabs that went, after every change to the model.
+tabs that went, after every change to the model, so switching users closes
+and reloads nothing.
 
 - **⌘W** on a Today tab, **Clear** and **Close Tabs Below** send tabs to the
-  archive; **⇧⌘T** brings back the last one archived.
+  archive; **⇧⌘T** brings back the last one the user on screen archived.
 - Today tabs unseen for 12 hours go to the archive on their own; the page on
   screen and pages playing sound stay.
 - **⌘Z / ⇧⌘Z** (outside the page, whose own editing keys win) undo and redo
@@ -471,7 +474,10 @@ browser's extensions, sound and mute, memory saver, passwords, permissions
 and downloads work for them unchanged. They belong to no session (owner 0)
 and sit in no tab of the workspace: `workspace.browse.tabs` lists them, which
 keeps `Workspace::prune_browser_panes` and the restore from dropping them.
-They browse with the shared default profile, keep their own history
+The first browser user's browse with the shared default profile, every
+other user's with a profile of its own (`Browser/Profiles/user-profile-<n>`,
+`BrowseState::pane_profile`), which also keys their history, passwords,
+site permissions and extension data. They keep their own history
 (`monocode://browse`), and agents' browser tools do not see them.
 
 Tab icons are fetched once per run by the address Chromium reports
@@ -531,7 +537,9 @@ bar shows it, and otherwise opens the board as a Dev tab
 
 Browser mode washes the sidebar and the frame around its page with a colour,
 as Arc's spaces do: Violet by default, or Blue, Teal, Green, Amber, Rose, or
-Graphite (none), from the Browser button's menu. The page's card stays opaque.
+Graphite (none), from the Browser button's menu. Each browser user has its
+own (`BrowseState::active_tint`; the first user's is the saved `tint`, the
+others' `user_tints`). The page's card stays opaque.
 The wash and the selected tab's fill follow the theme (lighter and weaker in
 light themes). In Dev mode nothing changes.
 
@@ -539,6 +547,8 @@ light themes). In Dev mode nothing changes.
 
 `SOCODE_MODES_DEV=<file>` runs commands a script writes to the file
 (`mode dev|browser`, `tab <url>`, `favorite`, `pin`, `folder <name>`, `name <text>`, `tint <name>`, `hold <pos>`,
-`release`, `compact on|off`, `group <url>`, `shot <png>`) and logs to
+`release`, `compact on|off`, `group <url>`, `users`, `user-add <tint> <name>`,
+`user-switch <i>`, `user-rename <i> <name>`, `user-tint <i> <tint>`,
+`user-move <i> <to>`, `user-remove <i>`, `shot <png>`) and logs to
 `<file>.log`. `shot` draws the window off screen and needs a
 `--features selftest` build; Chromium's pages are not in the picture.

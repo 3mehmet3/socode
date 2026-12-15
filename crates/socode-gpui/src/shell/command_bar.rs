@@ -388,7 +388,7 @@ impl Shell {
         Facts {
             active,
             today: !space.today.is_empty(),
-            archive: !browse.model.archive.is_empty(),
+            archive: browse.last_archived().is_some(),
             undo: browse.model.sidebar_undo_action().is_some(),
             redo: browse.model.sidebar_redo_action().is_some(),
             open_folders: space.folders.iter().any(|f| !f.collapsed),
@@ -1370,7 +1370,7 @@ impl Shell {
     /// The chosen command's fill: the Browser colour, faintly.
     fn browse_command_selection(&self) -> Hsla {
         let light = crate::theme::is_light();
-        match self.workspace.browse.tint.highlight(light) {
+        match self.workspace.browse.active_tint().highlight(light) {
             Some(tint) => tint,
             None => content(0.1),
         }

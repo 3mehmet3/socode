@@ -311,12 +311,15 @@ impl Shell {
     }
 
     /// The profile pane `pane`'s page browses with: a throwaway one of its
-    /// own when an agent asked for that, else its project's.
+    /// own when an agent asked for that; for Browser mode's own pages, their
+    /// browser user's (`BrowseState::pane_profile`: the first user's is the
+    /// shared default one); else its project's.
     pub(super) fn browser_pane_profile(&self, pane: i64) -> crate::browser::Profile {
         match self.workspace.browser_panes.get(&pane) {
             Some(state) => match &state.ephemeral {
                 Some(name) => crate::browser::Profile::Ephemeral(name.clone()),
-                None => self.browser_profile(state.owner),
+                None => (self.workspace.browse.pane_profile(pane))
+                    .unwrap_or_else(|| self.browser_profile(state.owner)),
             },
             None => crate::browser::Profile::Default,
         }

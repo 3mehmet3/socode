@@ -7,11 +7,13 @@
 //! browser's extensions, sound, memory saver and passwords work for them
 //! unchanged. They belong to no session (their owner is 0) and sit in no
 //! tab of the workspace: `workspace.browse.tabs` lists them, which keeps
-//! them from being pruned (`Workspace::prune_browser_panes`). They browse
-//! with the shared default profile and keep their own history.
+//! them from being pruned (`Workspace::prune_browser_panes`). Each browser
+//! user (a Space of the model, docs/native/browser-dev.md) browses with its
+//! own profile, the first one with the shared default profile, and keeps
+//! its own history.
 use super::*;
 use crate::browser::PageRequest;
-use crate::modes::{AppMode, BrowseSection, BrowseTint, ModeSlide, Swipe};
+use crate::modes::{AppMode, BrowseSection, BrowseTint, BrowseUserError, ModeSlide, Swipe};
 use gpui::{Div, ScrollDelta, ScrollWheelEvent, Stateful, TouchPhase};
 use std::time::{Duration, Instant};
 
@@ -457,7 +459,7 @@ impl Shell {
         if mode == AppMode::Browser {
             items.push(MenuItem::Separator);
             items.push(MenuItem::Header("Browser color".into()));
-            let current = self.workspace.browse.tint;
+            let current = self.workspace.browse.active_tint();
             for tint in BrowseTint::ALL {
                 items.push(
                     MenuAction::new(format!("tint:{}", tint.id()), tint.label())
@@ -513,7 +515,7 @@ impl Shell {
                 } else if let Some(tint) =
                     action.strip_prefix("tint:").and_then(BrowseTint::from_id)
                 {
-                    self.workspace.browse.tint = tint;
+                    self.workspace.browse.set_active_tint(tint);
                 }
             }
         }
@@ -722,6 +724,114 @@ impl Shell {
         result
     }
 
+    // ---- Browser users (docs/native/browser-dev.md) ----
+    //
+    // What is saved and the users' arithmetic are `BrowseState`'s
+    // (`users`, `active_user`, `user`); these make the change and keep the
+    // panes, the page on screen and the saved workspace whole after it.
+
+    /// The user at `index` comes on screen with the page it showed last,
+    /// or its first one. Nothing reloads: the other users' pages stay.
+    pub(crate) fn browse_switch_user(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), BrowseUserError> {
+        if index >= self.workspace.browse.user_count() {
+            return Err(BrowseUserError::Unknown);
+        }
+        if index == self.workspace.browse.active_user() {
+            return Ok(());
+        }
+        self.browse_close_peek(cx);
+        self.workspace.browse.switch_user(index)?;
+        self.browse_ensure_active();
+        if self.browser_mode() {
+            self.focus_browse_page(window, cx);
+        }
+        self.browse_users_changed(cx);
+        Ok(())
+    }
+
+    /// A new user, with a profile of its own and no tabs, at the end of
+    /// the order; returns its index. The user on screen stays: switch to
+    /// it with [`Self::browse_switch_user`].
+    pub(crate) fn browse_add_user(
+        &mut self,
+        name: &str,
+        tint: BrowseTint,
+        cx: &mut Context<Self>,
+    ) -> Result<usize, BrowseUserError> {
+        let index = self.workspace.browse.add_user(name, tint)?;
+        self.browse_users_changed(cx);
+        Ok(index)
+    }
+
+    pub(crate) fn browse_rename_user(
+        &mut self,
+        index: usize,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), BrowseUserError> {
+        self.workspace.browse.rename_user(index, name)?;
+        self.browse_users_changed(cx);
+        Ok(())
+    }
+
+    pub(crate) fn browse_set_user_tint(
+        &mut self,
+        index: usize,
+        tint: BrowseTint,
+        cx: &mut Context<Self>,
+    ) -> Result<(), BrowseUserError> {
+        self.workspace.browse.set_user_tint(index, tint)?;
+        self.browse_users_changed(cx);
+        Ok(())
+    }
+
+    /// The user at `index` moves to `to` in the order.
+    pub(crate) fn browse_move_user(
+        &mut self,
+        index: usize,
+        to: usize,
+        cx: &mut Context<Self>,
+    ) -> Result<(), BrowseUserError> {
+        self.workspace.browse.move_user(index, to)?;
+        self.browse_users_changed(cx);
+        Ok(())
+    }
+
+    /// Deletes the user at `index` (the caller asks the user first): its
+    /// tabs and their pages close, its favourites, archive and profile go,
+    /// and its data on disk is removed at the next start, before Chromium
+    /// could hold it open (`modes::remove_retired_user_data` in `main`).
+    /// Never the last user nor the first (default profile's) one.
+    pub(crate) fn browse_remove_user(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), BrowseUserError> {
+        let shown = index == self.workspace.browse.active_user();
+        if shown {
+            self.browse_close_peek(cx);
+        }
+        self.workspace.browse.remove_user(index)?;
+        // Closes the panes of the tabs that went, and saves.
+        self.browse_reconcile(cx);
+        if shown && self.browser_mode() {
+            self.focus_browse_page(window, cx);
+        }
+        Ok(())
+    }
+
+    fn browse_users_changed(&mut self, cx: &mut Context<Self>) {
+        self.persist(cx);
+        self.invalidate_chrome(cx);
+        cx.notify();
+    }
+
     /// The model tab of a pane of the user's own.
     pub(super) fn browse_model_tab(&self, pane: i64) -> Option<socode_browser::TabId> {
         self.workspace.browse.tab_of(pane)
@@ -746,23 +856,28 @@ impl Shell {
         }
     }
 
-    /// A new tab of the user's own, at the top of Today. `url` empty or
-    /// none: its address field takes the keyboard. Shown when `foreground`.
+    /// A new tab of the user's own, at the top of Today: of the user of
+    /// the page that opened it (`after`), else of the user on screen. `url`
+    /// empty or none: its address field takes the keyboard. Shown when
+    /// `foreground`.
     pub(super) fn browse_new_tab(
         &mut self,
         url: Option<String>,
-        _after: Option<i64>,
+        after: Option<i64>,
         foreground: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> i64 {
-        let previous = self.workspace.browse.model.active_tab().map(|tab| tab.id);
+        let user = after.and_then(|pane| self.workspace.browse.user_of(pane));
         let tab = self.browse_edit(cx, |model, now| {
-            let tab = model.new_tab(url.unwrap_or_default(), now);
-            if !foreground && let Some(previous) = previous {
-                model.activate_tab(previous, now);
-            }
-            tab
+            crate::modes::in_user(model, user, |model| {
+                let previous = model.active_tab().map(|tab| tab.id);
+                let tab = model.new_tab(url.unwrap_or_default(), now);
+                if !foreground && let Some(previous) = previous {
+                    model.activate_tab(previous, now);
+                }
+                tab
+            })
         });
         let pane = self.workspace.browse.pane_of(tab).unwrap_or_default();
         if foreground {
@@ -776,6 +891,13 @@ impl Shell {
     pub(super) fn browse_select(&mut self, pane: i64, window: &mut Window, cx: &mut Context<Self>) {
         if !self.workspace.browser_panes.contains_key(&pane) {
             return;
+        }
+        // Another user's tab: that user comes on screen.
+        if let Some(user) = self.workspace.browse.user_of(pane)
+            && user != self.workspace.browse.active_user()
+        {
+            self.browse_close_peek(cx);
+            let _ = self.workspace.browse.switch_user(user);
         }
         self.workspace.browse.active = Some(pane);
         if let Some(tab) = self.browse_model_tab(pane) {
@@ -797,7 +919,11 @@ impl Shell {
         let Some(tab) = self.browse_model_tab(pane) else {
             return self.browse_remove(pane, window, cx);
         };
-        let closed = self.browse_edit(cx, |model, now| model.close_tab(tab, now));
+        // A page of a user not on screen may close itself.
+        let user = self.workspace.browse.user_of(pane);
+        let closed = self.browse_edit(cx, |model, now| {
+            crate::modes::in_user(model, user, |model| model.close_tab(tab, now))
+        });
         if closed == Some(socode_browser::Closed::Unloaded) {
             self.browse_unload_page(pane);
             // The model moved its focus past the tab.
@@ -844,17 +970,20 @@ impl Shell {
     /// closes in its project too.
     pub(super) fn browse_remove(&mut self, pane: i64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.browse_model_tab(pane) {
+            let user = self.workspace.browse.user_of(pane);
             self.browse_edit(cx, |model, now| {
-                if model.close_tab(tab, now) == Some(socode_browser::Closed::Archived) {
-                    model.delete_archived(tab);
-                } else {
-                    model.remove_pin(tab, now);
-                    if model.all_tabs().any(|t| t.id == tab)
-                        && model.close_tab(tab, now) == Some(socode_browser::Closed::Archived)
-                    {
+                crate::modes::in_user(model, user, |model| {
+                    if model.close_tab(tab, now) == Some(socode_browser::Closed::Archived) {
                         model.delete_archived(tab);
+                    } else {
+                        model.remove_pin(tab, now);
+                        if model.all_tabs().any(|t| t.id == tab)
+                            && model.close_tab(tab, now) == Some(socode_browser::Closed::Archived)
+                        {
+                            model.delete_archived(tab);
+                        }
                     }
-                }
+                })
             });
         } else if self.workspace.browser_panes.contains_key(&pane) {
             let was_active = self.workspace.browse.active == Some(pane);
@@ -898,9 +1027,13 @@ impl Shell {
         }
     }
 
-    /// ⇧⌘T: the tab archived last comes back at the top of Today.
+    /// ⇧⌘T: the tab the user on screen archived last comes back at the
+    /// top of Today.
     pub(super) fn browse_reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let tab = self.browse_edit(cx, |model, now| model.restore_last_archived(now));
+        let Some(last) = self.workspace.browse.last_archived() else {
+            return;
+        };
+        let tab = self.browse_edit(cx, |model, now| model.restore_archived(last, now));
         if let Some(pane) = tab.and_then(|tab| self.workspace.browse.pane_of(tab)) {
             self.browse_select(pane, window, cx);
         }
@@ -1543,7 +1676,7 @@ impl Shell {
                 .into(),
             MenuAction::new("reopen", "Reopen Closed Tab")
                 .shortcut(format!("⇧{MOD}T"))
-                .disabled(browse.model.archive.is_empty())
+                .disabled(browse.last_archived().is_none())
                 .into(),
             MenuAction::new("new-folder", "New Folder").into(),
             MenuItem::Separator,
@@ -1815,7 +1948,8 @@ impl Shell {
                 );
             }
             "tint" => {
-                self.workspace.browse.tint = BrowseTint::from_id(arg).ok_or("unknown tint")?;
+                let tint = BrowseTint::from_id(arg).ok_or("unknown tint")?;
+                self.workspace.browse.set_active_tint(tint);
                 self.invalidate_chrome(cx);
             }
             "hold" => {
@@ -1848,11 +1982,71 @@ impl Shell {
             "group" => {
                 self.new_browser_pane(Some(arg.to_string()), window, cx);
             }
+            // Browser users: `users` logs them; the rest take a user's index.
+            "users" => {
+                for user in self.workspace.browse.users() {
+                    log::info!(
+                        "browser user {}: {} ({}), {:?}, {:?}, storage {:?}{}",
+                        user.index,
+                        user.name,
+                        user.tint.id(),
+                        user.space,
+                        user.profile,
+                        user.storage_key,
+                        if user.index == self.workspace.browse.active_user() {
+                            ", on screen"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            }
+            "user-add" => {
+                let (tint, name) = arg.split_once(' ').ok_or("user-add <tint> <name>")?;
+                let tint = BrowseTint::from_id(tint).ok_or("unknown tint")?;
+                self.browse_add_user(name, tint, cx).map_err(user_error)?;
+            }
+            "user-switch" => {
+                let index = arg.parse().map_err(|_| "not an index")?;
+                (self.browse_switch_user(index, window, cx)).map_err(user_error)?;
+            }
+            "user-rename" => {
+                let (index, name) = arg.split_once(' ').ok_or("user-rename <index> <name>")?;
+                let index = index.parse().map_err(|_| "not an index")?;
+                (self.browse_rename_user(index, name, cx)).map_err(user_error)?;
+            }
+            "user-tint" => {
+                let (index, tint) = arg.split_once(' ').ok_or("user-tint <index> <tint>")?;
+                let index = index.parse().map_err(|_| "not an index")?;
+                let tint = BrowseTint::from_id(tint).ok_or("unknown tint")?;
+                (self.browse_set_user_tint(index, tint, cx)).map_err(user_error)?;
+            }
+            "user-move" => {
+                let (index, to) = arg.split_once(' ').ok_or("user-move <index> <to>")?;
+                let index = index.parse().map_err(|_| "not an index")?;
+                let to = to.parse().map_err(|_| "not an index")?;
+                (self.browse_move_user(index, to, cx)).map_err(user_error)?;
+            }
+            "user-remove" => {
+                let index = arg.parse().map_err(|_| "not an index")?;
+                (self.browse_remove_user(index, window, cx)).map_err(user_error)?;
+            }
             _ => return Err(format!("unknown command {verb}")),
         }
         cx.notify();
         Ok(())
     }
+}
+
+/// A browser user change's refusal, for the development commands.
+fn user_error(error: BrowseUserError) -> String {
+    match error {
+        BrowseUserError::Unknown => "no such user",
+        BrowseUserError::EmptyName => "a user needs a name",
+        BrowseUserError::LastUser => "the last user stays",
+        BrowseUserError::DefaultUser => "the first user stays",
+    }
+    .to_string()
 }
 
 #[cfg(test)]
@@ -2037,6 +2231,64 @@ mod tests {
     }
 
     #[gpui::test]
+    fn browser_users_keep_their_pages_and_profiles_apart(cx: &mut TestAppContext) {
+        let (window, _) = browse_window(cx);
+        window
+            .update(cx, |shell, window, cx| {
+                shell.set_mode(AppMode::Browser, window, cx);
+                let first = shell.workspace.browse.today()[0];
+                let work = shell.browse_add_user("Work", BrowseTint::Blue, cx).unwrap();
+                assert_eq!(shell.workspace.browse.active_user(), 0);
+                shell.browse_switch_user(work, window, cx).unwrap();
+                let w =
+                    shell.browse_new_tab(Some("https://w.test/".into()), None, true, window, cx);
+                assert_eq!(shell.browse_entries()[0], w);
+                assert!(!shell.browse_entries().contains(&first));
+                // The first user's page stays, in the default profile; Work's
+                // browses with its own.
+                assert!(shell.workspace.browser_panes.contains_key(&first));
+                assert_eq!(
+                    shell.browser_pane_profile(first),
+                    crate::browser::Profile::Default
+                );
+                assert_eq!(
+                    shell.browser_pane_profile(w),
+                    crate::browser::Profile::Isolated("user-profile-2".into())
+                );
+                // A page Work's tab opens is Work's.
+                let opened = shell.browse_new_tab(
+                    Some("https://w2.test/".into()),
+                    Some(w),
+                    false,
+                    window,
+                    cx,
+                );
+                assert_eq!(shell.workspace.browse.user_of(opened), Some(work));
+                // Showing another user's tab brings its user on screen.
+                shell.browse_select(first, window, cx);
+                assert_eq!(shell.workspace.browse.active_user(), 0);
+                assert_eq!(shell.workspace.browse.active, Some(first));
+                shell.browse_switch_user(work, window, cx).unwrap();
+                assert_eq!(shell.workspace.browse.active, Some(w));
+                // The first user stays; Work goes, with its pages.
+                assert_eq!(
+                    shell.browse_remove_user(0, window, cx),
+                    Err(BrowseUserError::DefaultUser)
+                );
+                shell.browse_remove_user(work, window, cx).unwrap();
+                assert_eq!(shell.workspace.browse.user_count(), 1);
+                assert!(!shell.workspace.browser_panes.contains_key(&w));
+                assert!(!shell.workspace.browser_panes.contains_key(&opened));
+                assert_eq!(shell.workspace.browse.active, Some(first));
+                assert_eq!(
+                    shell.workspace.browse.retired_storage_keys(),
+                    ["user-profile-2"]
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn pinned_tabs_go_home_and_clear_archives_today_until_undone(cx: &mut TestAppContext) {
         let (window, _) = browse_window(cx);
         window
@@ -2200,7 +2452,7 @@ mod tests {
                 assert_eq!(shell.workspace.mode, AppMode::Dev);
                 shell.run_mode_menu(AppMode::Dev, "show:browser", window, cx);
                 shell.run_mode_menu(AppMode::Browser, "tint:teal", window, cx);
-                assert_eq!(shell.workspace.browse.tint, BrowseTint::Teal);
+                assert_eq!(shell.workspace.browse.active_tint(), BrowseTint::Teal);
             })
             .unwrap();
     }

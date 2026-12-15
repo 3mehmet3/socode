@@ -228,7 +228,7 @@ impl Shell {
         let position = self.mode_position();
         let browser = self.browser_presence();
         let light = crate::theme::is_light();
-        let tint = self.workspace.browse.tint.highlight(light);
+        let tint = self.workspace.browse.active_tint().highlight(light);
         let pill_fill = match tint {
             Some(tint) => mix(content(0.08), tint, browser),
             None => content(0.08),
@@ -828,7 +828,11 @@ impl Shell {
                             .rounded(px(FAVORITE_RADIUS))
                             .border_1()
                             .border_color(if selected {
-                                mix(content(0.1), self.workspace.browse.tint.swatch(), 0.5)
+                                mix(
+                                    content(0.1),
+                                    self.workspace.browse.active_tint().swatch(),
+                                    0.5,
+                                )
                             } else {
                                 content(0.05)
                             })
@@ -1142,7 +1146,7 @@ impl Shell {
         let light = crate::theme::is_light();
         self.workspace
             .browse
-            .tint
+            .active_tint()
             .highlight(light)
             .map_or(content(0.1), |tint| mix(content(0.1), tint, 0.75))
     }
@@ -1848,7 +1852,7 @@ impl Shell {
         let (top, bottom) = self
             .workspace
             .browse
-            .tint
+            .active_tint()
             .wash(amount, crate::theme::is_light());
         if top.a <= 0. && bottom.a <= 0. {
             return None;
@@ -1923,7 +1927,7 @@ impl Shell {
         }
         let split = pages.len() > 1;
         let active = self.workspace.browse.active;
-        let ring = self.workspace.browse.tint.swatch();
+        let ring = self.workspace.browse.active_tint().swatch();
         let frames = self.browse_live.pane_frames.clone();
         frames.borrow_mut().clear();
         let card = |id: SharedString, pane: Option<i64>, body: AnyElement| {
@@ -2167,7 +2171,7 @@ impl Shell {
     }
 
     fn browse_empty(&self, cx: &mut Context<Self>) -> AnyElement {
-        let tint = self.workspace.browse.tint.swatch();
+        let tint = self.workspace.browse.active_tint().swatch();
         div()
             .debug_selector(|| "browse-empty".into())
             .size_full()
