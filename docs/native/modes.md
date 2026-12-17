@@ -570,7 +570,9 @@ between users. A click opens a menu over it (in the child window,
 §Overlays): the users, the one on screen checked (picking one shows it) ·
 **Sign in to Gmail** / **Outlook** (the user's mail sign-in with the
 address filled in, when it has an email) · **Add Email…** / **Edit
-Email…** · **New Browser User…** · **Manage Users…** (this group). The
+Email…** · **Passwords…** (Settings → Browser → Saved passwords, showing
+that user's logins) · **New Browser User…** · **Manage Users…** (this
+group). The
 email and the new user open the rail's form over the card; the email form
 has the address alone, and Save with it empty forgets it.
 
@@ -586,6 +588,25 @@ user on screen unless another is chosen in **Import into**: its cookies into
 the user's Chromium profile and its passwords into that profile's vault
 (`modes::user_engine_profile`; the first user's are the default ones). With
 one user the choice is the shared profile or the project's own, as before.
+
+**Saved passwords** (`settings/pages/passwords.rs`) lists the logins of
+every vault (`Browser Passwords/<store>.db`: `default.db` for the first
+user, `user-profile-<n>.db` for the others, a project's own profile's
+under its profile id). While logins of more than one profile can show,
+each names its profile beside the site: a browser user's dot and name, a
+project's name with "(project)", "Removed user" for a user's vault left
+behind, "Plugin pages", or the store name. With two users or more a
+select over the list shows **All users**, one user's logins or **Other
+profiles** (vaults no user has); it filters the "Never saved" sites too.
+**Add Password…** opens a form at the top of the list: the site (`https`
+when no scheme is typed; it must give an http(s) origin), the user name,
+the password (hidden, the eye shows it) and, with two users or more, the
+user it is saved for (the user the list shows, else the user on screen).
+Enter in any field saves it with `Vault::save`, as a saved sign-in is
+saved (unlocking the vaults first when they are locked); a site and user
+name saved already is refused, to be edited in the list instead. A login's
+edit (after Touch ID) changes its user name and password; Enter saves it.
+Escape closes either form.
 
 #### Signing in as the user
 
