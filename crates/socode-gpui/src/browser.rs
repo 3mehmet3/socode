@@ -1520,9 +1520,9 @@ impl BrowserPage {
     }
 
     /// What the sidebar's address field always shows: the agent using the
-    /// page, "Not secure", "Fill as …" while a
-    /// sign-in field has the focus, the picker while it is up, and
-    /// the downloads while one is coming.
+    /// page, "Not secure", the picker while it is up, and the downloads
+    /// while one is coming. "Fill as …" is not among them: it shows under
+    /// the focused sign-in field, in the page (`browser_passwords.rs`).
     pub(crate) fn address_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let presence = self.presence_bar(cx);
         let unsafe_ = matches!(
@@ -1531,7 +1531,6 @@ impl BrowserPage {
         )
         .then(|| self.site_button(cx))
         .flatten();
-        let fill = self.password_fill_button(cx);
         let ready = self.host.view.borrow().is_some();
         let grab = self
             .picking()
@@ -1539,12 +1538,7 @@ impl BrowserPage {
         let downloads = (self.downloads_shown_in_field())
             .then(|| self.downloads_button(cx))
             .flatten();
-        if presence.is_none()
-            && unsafe_.is_none()
-            && fill.is_none()
-            && grab.is_none()
-            && downloads.is_none()
-        {
+        if presence.is_none() && unsafe_.is_none() && grab.is_none() && downloads.is_none() {
             return None;
         }
         Some(
@@ -1553,7 +1547,6 @@ impl BrowserPage {
                 .items_center()
                 .gap(px(2.))
                 .children(unsafe_)
-                .children(fill)
                 .children(grab)
                 .children(downloads)
                 .children(presence)
