@@ -83,8 +83,10 @@ ilo's Arc parity checklist), and the page sits on an inset card:
   While they are there the page's own toolbar leaves them out
   (`BrowserPage::nav_in_sidebar`); in a Dev pane or beside the narrow rail
   the toolbar has them.
-- **Address field**: the page's site, without `www.`. A click (or ⌘L) opens
-  the Command Bar on it; Copy URL shows under the pointer.
+- **Address field**: a search box at the top of the sidebar: a magnifying
+  glass (brighter under the pointer), then the page's site without `www.`,
+  or "Search or enter address" while no page is open. A click (or ⌘L)
+  opens the Command Bar on it; Copy URL shows under the pointer.
 - **Favourites**: icon tiles, at most 12, four to a row at most and spread
   evenly (5 as 3 + 2, 7 as 4 + 3). A double click goes back to the
   favourite's address. With none, a tab dragged under the address field
@@ -126,13 +128,18 @@ page's address chosen (`shell/command_bar.rs`). The address is typed there:
 in Browser mode the page's toolbar has no address field, only the site's
 button, the password key and its tools.
 
-It lists, as SOCode's (`browse_command::rows`): a sum's answer (Enter copies
+It lists (`browse_command::rows`): a sum's answer (Enter copies
 it), the commands the words name (best five: Pin Tab, Clear Today, Undo,
-Find in Page, Send to Chat, Switch to Dev Mode, …), the address typed or a
-search with the profile's engine (a local address such as `localhost:5173`
-is never searched), the open tabs that match (the user's and the
-projects'), and the history's pages not open already. With nothing typed it
-lists the tabs shown last. ↑/↓ choose (a row's address stands in the
+Find in Page, Send to Chat, Switch to Dev Mode, …), the address typed (a
+local address such as `localhost:5173` is never searched), the open tabs
+that match (**Switch to Tab**: the browser user on screen's, then the
+projects' pages; another user's tabs never show), the history's pages not
+open already, then a search with the profile's engine and the engine's
+completions. With nothing typed it lists the tabs shown last. The history
+is the user on screen's alone: its profile's store
+(`Stores::suggest_in`, `browser::history::user_store`), its own tabs'
+pages first, then (for the first user, whose profile the projects' pages
+share) the projects'. ↑/↓ choose (a row's address stands in the
 field), Enter runs, Esc or a click outside closes. Opened for a new tab, an
 empty Enter opens a blank tab, whose page lists the project's dev servers.
 In Browser mode it draws in the overlay window, over the live page
@@ -141,7 +148,8 @@ In Browser mode it draws in the overlay window, over the live page
 - **Inline completion**: a popular domain completes what is typed at the
   end, the rest chosen (`socode_browser::omnibox::top_domain`: "git" →
   github.com): the next key replaces it, → keeps it, ⌫ takes it off. The
-  domain's row comes first, then a search for what was typed.
+  domain's row comes first; a search for what was typed follows the tabs
+  and pages.
 - **The search engine's suggestions**, as SOCode's: a moment (180 ms) after
   the last key, what was typed goes to the engine's suggestion address
   (`SearchEngine::suggest_url`; Google, Bing, DuckDuckGo) on a fresh
@@ -514,6 +522,14 @@ other user's with a profile of its own (`Browser/Profiles/user-profile-<n>`,
 `BrowseState::pane_profile`), which also keys their history, passwords,
 site permissions and extension data. They keep their own history
 (`monocode://browse`), and agents' browser tools do not see them.
+
+Each user's history is its own. ⌘Y in Browser mode lists the user on
+screen's (`HistoryView::for_user`: its profile's store only, its own tabs'
+visits under its name and, with **All projects**, everything else that
+profile visited); with a project's page on screen it lists that project's,
+as in Dev mode. A user's page's own suggestions and new tab page read only
+its user's store too (`PageHistory::read_store`); a project's page reads
+every store, as it always has.
 
 Tab icons go by the first address Chromium reports, which is saved with
 the pane (`socode_core::browser::favicon`, `favicons.rs`). Every address
