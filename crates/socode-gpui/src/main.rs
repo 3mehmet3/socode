@@ -635,6 +635,11 @@ fn main() {
             None
         }
     };
+    // The app saves over what it restored: keep a workspace that no longer
+    // reads as a whole before then, so nothing of it is lost for good.
+    if let Some(saved) = saved.as_deref() {
+        workspace::Workspace::back_up_unreadable(saved, &data_dir());
+    }
     let existing_project = if use_monocode {
         saved
             .as_deref()

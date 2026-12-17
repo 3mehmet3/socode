@@ -528,10 +528,16 @@ as in Dev mode. A user's page's own suggestions and new tab page read only
 its user's store too (`PageHistory::read_store`); a project's page reads
 every store, as it always has.
 
-
-Tab icons are fetched once per run by the address Chromium reports
-(`socode_core::browser::favicon`, `favicons.rs`) and saved with the pane;
-a monogram in the site's colour stands in until one arrives.
+Tab icons go by the first address Chromium reports, which is saved with
+the pane (`socode_core::browser::favicon`, `favicons.rs`). Every address
+the page names and the site's `/apple-touch-icon.png` are candidates: those
+whose names say 32 pixels or more first, then SVGs, then the rest; the
+first at least 32 pixels wide wins, else the biggest. Each is fetched once
+per run without cookies (no third-party icon service), an ICO gives its
+biggest frame, and the icon is drawn off the main thread at exactly twice
+the points it is shown at (Lanczos3 down, a whole factor up pixel for
+pixel, SVGs rendered at that size). A monogram in the site's colour stands
+in until one arrives.
 
 ### Browser users
 

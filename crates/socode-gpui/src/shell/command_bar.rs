@@ -1401,7 +1401,7 @@ impl Shell {
     fn browse_row_favicon(&self, pane: i64, url: &str, cx: &mut Context<Self>) -> AnyElement {
         let favicon = (self.workspace.browser_panes.get(&pane))
             .and_then(|state| state.favicon.clone())
-            .and_then(|f| crate::favicons::icon(&f, cx));
+            .and_then(|f| crate::favicons::icon(&f, 16., cx));
         match favicon {
             Some(image) => gpui::img(image)
                 .size(px(16.))

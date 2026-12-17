@@ -244,7 +244,9 @@ mod tests {
         page.update(cx, |page, cx| page.load("https://a.test/".into(), cx));
         event(&page, Address("https://a.test/".into()), cx);
         event(&page, Title("A".into()), cx);
-        event(&page, Favicon("https://a.test/icon.png".into()), cx);
+        // Every icon the page names; the first names it.
+        let icons = ["https://a.test/icon.png", "https://a.test/icon-192x192.png"];
+        event(&page, Favicon(icons.map(String::from).to_vec()), cx);
         // The same commit reported again, and a reload: one visit.
         event(&page, Address("https://a.test/".into()), cx);
         page.update(cx, |page, _| page.reload(false));
