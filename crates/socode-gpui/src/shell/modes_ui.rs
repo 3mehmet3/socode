@@ -532,9 +532,12 @@ impl Shell {
             .size_full()
             .flex()
             .flex_col()
+            .relative()
             .pl(px(6.))
             .pr(px(6.))
             .pt(px(4.))
+            // A pull down from the list's top: the tabs slide down.
+            .children(self.browse_user_pull_slide(false))
             .child(self.browse_address_field(cx))
             .child(self.browse_favorites(favorites, cx))
             .child(
@@ -544,6 +547,9 @@ impl Shell {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .when(!self.browse_live.drawing_other_user, |d| {
+                        d.track_scroll(&self.browse_live.tabs_scroll)
+                    })
                     .pb_2()
                     .flex()
                     .flex_col()
@@ -580,6 +586,11 @@ impl Shell {
             // Who browses here, at the foot as Arc's profile and Spaces
             // are, over the mode bar's dots (shell/browse_users.rs).
             .children(self.browse_user_card(cx))
+            // Pulled far enough: the users' panel over the sidebar.
+            .children(self.browse_user_picker(false))
+            .when(!self.browse_live.drawing_other_user, |d| {
+                d.child(self.browse_user_pull_catcher(cx))
+            })
             .into_any_element()
     }
 
@@ -1888,14 +1899,23 @@ impl Shell {
             .debug_selector(|| "browse-sidebar".into())
             .role(Role::Navigation)
             .aria_label("Browser tabs")
+            .relative()
             .size_full()
             .overflow_y_scroll()
+            .when(!self.browse_live.drawing_other_user, |d| {
+                d.track_scroll(&self.browse_live.tabs_scroll)
+            })
             .flex()
             .flex_col()
             .items_center()
             .gap(px(2.))
             .py_1()
+            .children(self.browse_user_pull_slide(true))
             .children(items)
+            .children(self.browse_user_picker(true))
+            .when(!self.browse_live.drawing_other_user, |d| {
+                d.child(self.browse_user_pull_catcher(cx))
+            })
             .into_any_element()
     }
 

@@ -8,14 +8,11 @@
 //! go through the shell's `browse_*_user`.
 use super::*;
 use crate::modes::BrowseTint;
-use gpui::{FocusHandle, Hsla};
+use gpui::{FocusHandle, ScrollDelta, ScrollWheelEvent, TouchPhase};
 use socode_browser::profiles::UserProfileId;
+use std::time::{Duration, Instant};
 
-/// A dot's room on the bar and its mark; the "+"'s room; a row's height.
-const DOT_SLOT: f32 = 9.;
-const DOT: f32 = 5.;
-const COMPACT_DOT_SLOT: f32 = 5.;
-const COMPACT_DOT: f32 = 3.;
+/// The "+"'s room on the bar; a row's height.
 const ADD_SLOT: f32 = 13.;
 const ROW_HEIGHT: f32 = 16.;
 /// The form's width and its colour swatches.
@@ -41,6 +38,9 @@ pub(super) struct UserForm {
     /// What the form opens over: Browser's button on the mode bar, or the
     /// sidebar's user card.
     anchor: AnchorSlot,
+    /// Opened from the users' panel: the middle of the page on screen,
+    /// which the form is centred on instead.
+    center: Option<Point<Pixels>>,
     _events: Vec<Subscription>,
 }
 
@@ -60,101 +60,24 @@ pub(super) fn mail_name(email: &str) -> &'static str {
 }
 
 impl Shell {
-    // ---- The mode bar's dots ----
+    // ---- The mode bar's "+" ----
 
-    /// The room the users' row takes beside Browser's label: the dots with
-    /// two users or more, and the "+".
+    /// The room the "+" takes beside Browser's label.
     pub(super) fn mode_bar_users_width(&self, compact: bool) -> f32 {
-        if compact {
-            return 0.;
-        }
-        let users = self.workspace.browse.user_count();
-        let dots = if users >= 2 { users } else { 0 };
-        dots as f32 * DOT_SLOT + ADD_SLOT + 2.
+        if compact { 0. } else { ADD_SLOT + 2. }
     }
 
-    /// The row Browser's button carries: a dot per user (two or more), the
-    /// one on screen filled with its colour as far as the rail is on it,
-    /// and the "+" for a new user, which shows only under the pointer
-    /// while there is one user. The compact rail's narrow button shows the
-    /// dots alone, under its icon, as marks.
+    /// The "+" Browser's button carries for a new user, shown under the
+    /// pointer. The users have no marks on the bar: they are picked by
+    /// pulling the sidebar down (the users' panel, "Pulling down").
     pub(super) fn mode_bar_users(
         &self,
         compact: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let browse = &self.workspace.browse;
-        let users = browse.users();
-        if compact && users.len() < 2 {
+        if compact {
             return None;
         }
-        let stops = self.mode_stops();
-        let position = self.mode_position();
-        let active = browse.active_user();
-        let dots = (users.len() >= 2).then_some(users).into_iter().flatten();
-        let dots = dots.map(|user| {
-            let ix = user.index;
-            let weight = stops.user_weight(ix, active, position);
-            let swatch = user.tint.swatch();
-            let mut fill = swatch;
-            fill.a *= weight;
-            let mark = div()
-                .size(px(if compact { COMPACT_DOT } else { DOT }))
-                .flex_shrink_0()
-                .rounded_full()
-                .border_1()
-                .border_color(mix_ink(content(0.4), swatch, weight))
-                .bg(fill);
-            if compact {
-                return div()
-                    .w(px(COMPACT_DOT_SLOT))
-                    .flex()
-                    .justify_center()
-                    .child(mark)
-                    .into_any_element();
-            }
-            div()
-                .id(SharedString::from(format!("mode-user-{ix}")))
-                .debug_selector(move || format!("mode-user-{ix}"))
-                .role(Role::Button)
-                .aria_label(format!("Browser user {}", user.name))
-                .aria_selected(ix == active)
-                .cursor_pointer()
-                .w(px(DOT_SLOT))
-                .h(px(ROW_HEIGHT))
-                .flex_shrink_0()
-                .rounded(px(3.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .hover(|s| s.bg(content(0.08)))
-                .tooltip(crate::theme::tip(match &user.email {
-                    Some(email) => format!("{} ({email})", user.name),
-                    None => user.name.clone(),
-                }))
-                // The button under it would switch modes or start a drag.
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.show_browse_user(ix, window, cx);
-                }))
-                .child(mark)
-                .into_any_element()
-        });
-        if compact {
-            return Some(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom(px(1.))
-                    .flex()
-                    .justify_center()
-                    .children(dots)
-                    .into_any_element(),
-            );
-        }
-        let alone = self.workspace.browse.user_count() < 2;
         let add = div()
             .id("mode-user-add")
             .debug_selector(|| "mode-user-add".into())
@@ -170,9 +93,8 @@ impl Shell {
             .justify_center()
             .text_color(content(0.45))
             .hover(|s| s.bg(content(0.08)).text_color(content(0.9)))
-            .when(alone, |d| {
-                d.opacity(0.).group_hover("mode-browser", |s| s.opacity(1.))
-            })
+            .opacity(0.)
+            .group_hover("mode-browser", |s| s.opacity(1.))
             .tooltip(crate::theme::tip("New Browser User"))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| {
@@ -186,7 +108,6 @@ impl Shell {
                 .ml(px(2.))
                 .flex()
                 .items_center()
-                .children(dots)
                 .child(add)
                 .into_any_element(),
         )
@@ -199,6 +120,28 @@ impl Shell {
     pub(super) fn open_browse_user_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let anchor = self.browse_live.user_anchor.clone();
         self.open_user_form(None, anchor, window, cx);
+    }
+
+    /// Opens the New Browser User form in the middle of the page on screen
+    /// (of the window without one): the users' panel's "New User".
+    pub(super) fn open_browse_user_form_centered(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let page = (self.workspace.browse.active)
+            .and_then(|pane| self.browse_live.pane_frames.borrow().get(&pane).copied());
+        let center = page.map_or_else(
+            || {
+                let size = window.viewport_size();
+                gpui::point(size.width / 2., size.height / 2.)
+            },
+            |page| page.center(),
+        );
+        self.open_browse_user_form(window, cx);
+        if let Some(form) = &mut self.browse_live.user_form {
+            form.center = Some(center);
+        }
     }
 
     /// Opens the form for the email of the user at `index`, over the
@@ -278,6 +221,7 @@ impl Shell {
             unnamed: false,
             edit,
             anchor,
+            center: None,
             _events: events,
         });
         window.focus(&focus, cx);
@@ -674,7 +618,10 @@ impl Shell {
         Some(
             popover(
                 "browse-user-form-popover",
-                Anchor::Slot(form.anchor.clone()),
+                match form.center {
+                    Some(center) => Anchor::CenterOn(center),
+                    None => Anchor::Slot(form.anchor.clone()),
+                },
             )
             .side(Side::Top)
             .align(Align::Start)
@@ -916,19 +863,483 @@ impl Shell {
         browse.selection = selection;
         body
     }
+
+    // ---- Pulling down: the users' panel ----
+
+    /// A pull may start: Browser mode (one user is enough: the panel
+    /// offers "New User"), the rail at rest.
+    fn browse_can_pull(&self) -> bool {
+        self.browser_mode() && self.workspace.browse.user_count() > 0 && !self.mode_moving()
+    }
+
+    /// Catches two-finger pulls over the user on screen's sidebar before
+    /// its list sees them (the capture phase, ahead of the rail's swipe):
+    /// one down from the list's top slides the tabs and opens the users'
+    /// panel; any other scrolls, or swipes the rail, as before.
+    pub(super) fn browse_user_pull_catcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let shell = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let inside =
+                        bounds.contains(&event.position) && hitbox.should_handle_scroll(window);
+                    let took = shell
+                        .update(cx, |shell, cx| {
+                            shell.browse_pull_wheel(event, inside, window, cx)
+                        })
+                        .unwrap_or(false);
+                    if took {
+                        cx.stop_propagation();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// A wheel event for the pull (`inside`: over the sidebar). Returns
+    /// whether the pull took it. Mice and momentum after the lift never
+    /// pull.
+    fn browse_pull_wheel(
+        &mut self,
+        event: &ScrollWheelEvent,
+        inside: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ScrollDelta::Pixels(delta) = event.delta else {
+            return false;
+        };
+        let (dx, dy) = (delta.x.as_f32(), delta.y.as_f32());
+        let now = Instant::now();
+        let (step, before) = match event.touch_phase {
+            TouchPhase::Started => {
+                // A pull still under way lost its lift: it lets go.
+                self.finish_browse_pull(false, window, cx);
+                if !inside || !self.browse_can_pull() {
+                    return false;
+                }
+                let browse = &self.workspace.browse;
+                let at_top = self.browse_live.tabs_scroll.offset().y >= px(-0.5);
+                let mut pull =
+                    crate::modes::UserPull::new(at_top, browse.user_count(), browse.active_user());
+                let before = pull.picked();
+                let step = pull.travel(dx, dy);
+                self.browse_live.user_pull = Some(pull);
+                self.browse_live.user_pull_opened_at = None;
+                self.browse_live.user_pull_picked_at = None;
+                (step, before)
+            }
+            TouchPhase::Moved => match self.browse_live.user_pull.as_mut() {
+                Some(pull) => {
+                    let before = pull.picked();
+                    (pull.travel(dx, dy), before)
+                }
+                None => return false,
+            },
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                return self.finish_browse_pull(true, window, cx);
+            }
+        };
+        self.browse_live.user_pull_at = Some(now);
+        if step.opened {
+            self.browse_live.user_pull_opened_at = Some(now);
+        }
+        if step.moved {
+            self.browse_live.user_pull_picked_at = Some((before, now));
+        }
+        let new_user = (self.browse_live.user_pull.as_ref()).is_some_and(|pull| pull.new_user());
+        if step.moved && new_user {
+            // Past the last user: "New User", felt as a stronger click.
+            haptic_burst(cx);
+        } else if step.opened || step.moved {
+            haptic_click();
+        }
+        if step.taken {
+            self.browse_live.user_pull_release = None;
+            self.notify_mode_chrome(cx);
+        }
+        step.taken
+    }
+
+    /// The pull is over: lifted with the panel open, the user picked comes
+    /// on screen; short of it, or lost (`lifted` false), nothing changes.
+    /// The panel closes and the tabs slide back up. Returns whether the
+    /// gesture was a pull.
+    fn finish_browse_pull(
+        &mut self,
+        lifted: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.browse_live.user_pull_at = None;
+        let Some(pull) = self.browse_live.user_pull.take() else {
+            return false;
+        };
+        if !pull.pulling() {
+            return false;
+        }
+        let picked = pull.picked();
+        if lifted && pull.open() && self.browser_mode() {
+            if pull.new_user() {
+                self.open_browse_user_form_centered(window, cx);
+            } else if picked != self.workspace.browse.active_user() {
+                self.show_browse_user(picked, window, cx);
+            }
+        }
+        if !cx.reduce_motion() && pull.slide() > 0.5 {
+            self.browse_live.user_pull_release =
+                Some(crate::modes::PullRelease::new(pull.slide(), Instant::now()));
+        }
+        self.notify_mode_chrome(cx);
+        true
+    }
+
+    /// For each frame: ends a pull whose lift never came and a slide back
+    /// that is over. Returns whether the pull still needs frames.
+    pub(super) fn settle_browse_pull(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let now = Instant::now();
+        if (self.browse_live.user_pull_at)
+            .is_some_and(|at| now.saturating_duration_since(at) > PULL_STALE)
+        {
+            self.finish_browse_pull(false, window, cx);
+        }
+        if (self.browse_live.user_pull_release).is_some_and(|release| release.at(now).1) {
+            self.browse_live.user_pull_release = None;
+        }
+        self.browse_live.user_pull_release.is_some()
+            || (self.browse_live.user_pull.as_ref()).is_some_and(|pull| pull.pulling())
+    }
+
+    /// The room the tabs slide down by over the user on screen's sidebar,
+    /// as the fingers pull and as they go back up after the lift, with a
+    /// hint that fades in toward the panel. Nothing at rest.
+    pub(super) fn browse_user_pull_slide(&self, compact: bool) -> Option<AnyElement> {
+        if self.browse_live.drawing_other_user {
+            return None;
+        }
+        let (height, progress) = match &self.browse_live.user_pull {
+            Some(pull) if pull.pulling() => (pull.slide(), pull.progress()),
+            _ => (
+                (self.browse_live.user_pull_release)
+                    .map_or(0., |release| release.at(Instant::now()).0),
+                0.,
+            ),
+        };
+        if height < 0.5 {
+            return None;
+        }
+        let hint = (!compact).then(|| {
+            div()
+                .text_size(px(11.))
+                .text_color(content(0.25 + 0.4 * progress))
+                .child("Pull to switch user")
+        });
+        Some(
+            div()
+                .debug_selector(|| "browse-user-pull-slide".into())
+                .w_full()
+                .h(px(height))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .children(hint)
+                .into_any_element(),
+        )
+    }
+
+    /// The users' panel an open pull shows over the whole sidebar: a list
+    /// of the users in its middle, each its initial on its colour, its
+    /// name and email (the initial alone in the compact rail), the user on
+    /// screen ticked and the one the fingers picked grown and lit.
+    /// Nothing while it is closed.
+    pub(super) fn browse_user_picker(&self, compact: bool) -> Option<AnyElement> {
+        if self.browse_live.drawing_other_user {
+            return None;
+        }
+        let pull = (self.browse_live.user_pull.as_ref()).filter(|pull| pull.open())?;
+        let now = Instant::now();
+        let shown = (self.browse_live.user_pull_opened_at)
+            .map_or(1., |at| crate::modes::eased_since(at, now, PANEL_MOTION));
+        let picked = pull.picked();
+        // How grown each user is: the one picked growing, the one before
+        // it shrinking.
+        let (before, grow) = match self.browse_live.user_pull_picked_at {
+            Some((before, at)) => (
+                Some(before),
+                crate::modes::eased_since(at, now, PICK_MOTION),
+            ),
+            None => (None, 1.),
+        };
+        let browse = &self.workspace.browse;
+        let active = browse.active_user();
+        let users = browse.users();
+        let (small, big) = if compact {
+            (PANEL_AVATAR_COMPACT, PANEL_AVATAR_COMPACT_PICKED)
+        } else {
+            (PANEL_AVATAR, PANEL_AVATAR_PICKED)
+        };
+        let rows = users.into_iter().map(|user| {
+            let ix = user.index;
+            let weight = if ix == picked {
+                grow
+            } else if Some(ix) == before {
+                1. - grow
+            } else {
+                0.
+            };
+            let side = small + (big - small) * weight;
+            let avatar = div()
+                .size(px(side))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(user.tint.swatch())
+                .when(ix == picked, |d| d.border_2().border_color(content(0.9)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(side * 0.42))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(gpui::white())
+                .child(
+                    div()
+                        .line_height(px(side))
+                        .text_center()
+                        .child(user_initial(&user.name)),
+                );
+            let label = (!compact).then(|| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .when(ix == picked, |d| {
+                                d.debug_selector(|| "browse-user-pick-name".into())
+                            })
+                            .truncate()
+                            .text_size(px(13. + 2. * weight))
+                            .font_weight(if ix == picked {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(content(0.7 + 0.25 * weight))
+                            .child(user.name.clone()),
+                    )
+                    .children(user.email.clone().map(|email| {
+                        div()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(content(0.45))
+                            .child(email)
+                    }))
+            });
+            div()
+                .debug_selector(move || format!("browse-user-pick-{ix}"))
+                .w_full()
+                .h(px(side + if compact { 6. } else { 14. }))
+                .flex_shrink_0()
+                .px(px(if compact { 0. } else { 10. }))
+                .rounded(px(10.))
+                .flex()
+                .items_center()
+                .when(compact, |d| d.justify_center())
+                .gap(px(10.))
+                .opacity(0.6 + 0.4 * weight)
+                .bg(content(0.1 * weight))
+                .child(avatar)
+                .children(label)
+                .when(!compact && ix == active, |d| {
+                    d.child(icon("check", 13.).text_color(content(0.55)))
+                })
+        });
+        // After the users, a little farther down: "New User".
+        let new_ix = browse.user_count();
+        let weight = if pull.new_user() {
+            grow
+        } else if before == Some(new_ix) {
+            1. - grow
+        } else {
+            0.
+        };
+        let side = small + (big - small) * weight;
+        let new_row = div()
+            .debug_selector(|| "browse-user-pick-new".into())
+            .w_full()
+            .h(px(side + if compact { 6. } else { 14. }))
+            .mt(px(8.))
+            .flex_shrink_0()
+            .px(px(if compact { 0. } else { 10. }))
+            .rounded(px(10.))
+            .flex()
+            .items_center()
+            .when(compact, |d| d.justify_center())
+            .gap(px(10.))
+            .opacity(0.6 + 0.4 * weight)
+            .bg(content(0.1 * weight))
+            .child(
+                div()
+                    .size(px(side))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(content(0.35 + 0.5 * weight))
+                    .text_color(content(0.6 + 0.35 * weight))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon("plus", side * 0.4)),
+            )
+            .when(!compact, |d| {
+                d.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13. + 2. * weight))
+                        .font_weight(if weight > 0.5 {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(content(0.7 + 0.25 * weight))
+                        .child("New User…"),
+                )
+            });
+        let row = div()
+            .w_full()
+            .max_w(px(PANEL_LIST_WIDTH))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .children(rows)
+            .child(new_row);
+        let title = (!compact).then(|| {
+            div()
+                .text_size(px(11.))
+                .text_color(content(0.45))
+                .child("Switch user")
+        });
+        let hint = (!compact).then(|| {
+            div()
+                .text_size(px(10.5))
+                .text_color(content(0.35))
+                .child("Swipe to choose, lift to switch")
+        });
+        Some(
+            div()
+                .debug_selector(|| "browse-user-picker".into())
+                .absolute()
+                .top(px(PANEL_INSET))
+                .bottom(px(PANEL_INSET))
+                .left(px(PANEL_INSET))
+                .right(px(PANEL_INSET))
+                .opacity(shown)
+                .rounded(px(PANEL_RADIUS))
+                .shadow(crate::popover::shadow())
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        |bounds, _, window, _| {
+                            crate::popover::paint_glass(
+                                bounds,
+                                gpui::Corners::all(px(PANEL_RADIUS)),
+                                crate::popover::glass_tint(),
+                                window,
+                            )
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .size_full()
+                        .px(px(if compact { 2. } else { 10. }))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(14.))
+                        .children(title)
+                        .child(row)
+                        .children(hint),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(PANEL_RADIUS))
+                        .border_1()
+                        .border_color(content(0.1)),
+                )
+                .into_any_element(),
+        )
+    }
 }
 
-/// `t` of the way from `from` to `to`.
-fn mix_ink(from: Hsla, to: Hsla, t: f32) -> Hsla {
-    let t = t.clamp(0., 1.);
-    let (a, b) = (gpui::Rgba::from(from), gpui::Rgba::from(to));
-    gpui::Rgba {
-        r: a.r + (b.r - a.r) * t,
-        g: a.g + (b.g - a.g) * t,
-        b: a.b + (b.b - a.b) * t,
-        a: a.a + (b.a - a.a) * t,
+/// The users' panel: its avatars, at rest and picked (and in the compact
+/// rail), how far it keeps from the sidebar's edges, its corners; how long
+/// it takes to come in, and a user to grow.
+const PANEL_AVATAR: f32 = 28.;
+const PANEL_AVATAR_PICKED: f32 = 40.;
+const PANEL_LIST_WIDTH: f32 = 240.;
+const PANEL_AVATAR_COMPACT: f32 = 24.;
+const PANEL_AVATAR_COMPACT_PICKED: f32 = 34.;
+const PANEL_INSET: f32 = 4.;
+const PANEL_RADIUS: f32 = 12.;
+const PANEL_MOTION: Duration = Duration::from_millis(170);
+const PICK_MOTION: Duration = Duration::from_millis(150);
+/// After this long without an event a pull is over, its lift lost. Long,
+/// as fingers held still on a user send nothing.
+const PULL_STALE: Duration = Duration::from_secs(4);
+
+/// Three firm clicks in a row: stronger than one, for "New User".
+fn haptic_burst(cx: &mut Context<Shell>) {
+    haptic_click();
+    cx.spawn(async move |_, cx| {
+        for _ in 0..2 {
+            cx.background_executor().timer(HAPTIC_BURST_GAP).await;
+            haptic_click();
+        }
+    })
+    .detach();
+}
+
+/// The time between a burst's clicks.
+const HAPTIC_BURST_GAP: Duration = Duration::from_millis(45);
+
+/// A firm click under the fingers on a Force Touch trackpad (none
+/// elsewhere, nor with "Force Click and haptic feedback" off): as the
+/// users' panel opens and as the fingers pick another user.
+fn haptic_click() {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::{
+            NSHapticFeedbackManager, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime,
+            NSHapticFeedbackPerformer,
+        };
+        NSHapticFeedbackManager::defaultPerformer().performFeedbackPattern_performanceTime(
+            NSHapticFeedbackPattern::LevelChange,
+            NSHapticFeedbackPerformanceTime::Now,
+        );
     }
-    .into()
 }
 
 #[cfg(test)]
@@ -1142,5 +1553,186 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_pull_down_slides_the_tabs_then_the_panel_picks_a_user(cx: &mut TestAppContext) {
+        use crate::modes::{PULL_OPEN, PULL_STEP};
+        let window = browse_window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |shell, _, cx| {
+                shell.browse_add_user("Work", BrowseTint::Blue, cx).unwrap();
+                shell
+                    .browse_add_user("Home", BrowseTint::Green, cx)
+                    .unwrap();
+                shell.invalidate_chrome(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let sidebar = visual.debug_bounds("browse-sidebar").expect("the sidebar");
+        let tabs = visual.debug_bounds("browse-tabs").expect("the tab list");
+        let at = tabs.center();
+        let wheel = move |dx: f32, dy: f32, phase: TouchPhase| ScrollWheelEvent {
+            position: at,
+            delta: ScrollDelta::Pixels(gpui::point(px(dx), px(dy))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: phase,
+        };
+        let touch = |visual: &mut VisualTestContext| {
+            visual.simulate_mouse_move(at, None, gpui::Modifiers::default());
+            visual.simulate_event(wheel(0., 0., TouchPhase::Started));
+        };
+        let go = |visual: &mut VisualTestContext, dx: f32, dy: f32| {
+            visual.simulate_event(wheel(dx, dy, TouchPhase::Moved));
+            visual.run_until_parked();
+        };
+        let lift = |visual: &mut VisualTestContext| {
+            visual.simulate_event(wheel(0., 0., TouchPhase::Ended));
+            visual.run_until_parked();
+        };
+        let user = |visual: &mut VisualTestContext| {
+            window
+                .update(visual, |shell, _, _| shell.workspace.browse.active_user())
+                .unwrap()
+        };
+        let picked = |visual: &mut VisualTestContext| {
+            window
+                .update(visual, |shell, _, _| {
+                    shell
+                        .browse_live
+                        .user_pull
+                        .as_ref()
+                        .map(|pull| pull.picked())
+                })
+                .unwrap()
+        };
+        // First the tabs slide down after the fingers; no panel yet.
+        touch(visual);
+        go(visual, 0., 10.);
+        go(visual, 0., 30.);
+        let slid = visual.debug_bounds("browse-tabs").unwrap();
+        assert!(slid.top() > tabs.top() + px(10.), "{slid:?} below {tabs:?}");
+        assert!(visual.debug_bounds("browse-user-pull-slide").is_some());
+        assert!(visual.debug_bounds("browse-user-picker").is_none());
+        // Short of the panel, the lift changes nothing.
+        lift(visual);
+        assert_eq!(user(visual), 0);
+        assert!(visual.debug_bounds("browse-user-picker").is_none());
+        // Far enough: the panel fills the sidebar, every user in a row,
+        // the user on screen picked and grown.
+        touch(visual);
+        go(visual, 0., 10.);
+        go(visual, 0., PULL_OPEN);
+        let panel = visual
+            .debug_bounds("browse-user-picker")
+            .expect("the panel");
+        assert!(
+            panel.size.width > sidebar.size.width - px(10.),
+            "{panel:?} in {sidebar:?}"
+        );
+        assert!(
+            panel.size.height > sidebar.size.height - px(10.),
+            "{panel:?} in {sidebar:?}"
+        );
+        // A list: one user under the other, the one picked the taller.
+        let first = visual.debug_bounds("browse-user-pick-0").unwrap();
+        let second = visual.debug_bounds("browse-user-pick-1").unwrap();
+        assert!(second.top() >= first.bottom() && (second.left() - first.left()).abs() < px(1.));
+        assert!(first.size.height > second.size.height);
+        assert!(visual.debug_bounds("browse-user-pick-2").is_some());
+        assert!(visual.debug_bounds("browse-user-pick-name").is_some());
+        assert_eq!(picked(visual), Some(0));
+        // Less than a step does not pick; a step does, a user at a time.
+        go(visual, PULL_STEP * 0.4, 0.);
+        assert_eq!(picked(visual), Some(0));
+        go(visual, PULL_STEP * 0.3, 0.);
+        assert_eq!(picked(visual), Some(1));
+        go(visual, PULL_STEP, 0.);
+        assert_eq!(picked(visual), Some(2));
+        go(visual, -PULL_STEP, 0.);
+        assert_eq!(picked(visual), Some(1));
+        assert_eq!(user(visual), 0);
+        lift(visual);
+        assert_eq!(user(visual), 1);
+        assert!(visual.debug_bounds("browse-user-picker").is_none());
+        assert_eq!(
+            window
+                .update(visual, |shell, _, _| shell.workspace.mode)
+                .unwrap(),
+            AppMode::Browser
+        );
+        // Opened and lifted on the user on screen: nothing changes.
+        touch(visual);
+        go(visual, 0., 10.);
+        go(visual, 0., PULL_OPEN);
+        lift(visual);
+        assert_eq!(user(visual), 1);
+        // Up first is the list's own scroll.
+        touch(visual);
+        go(visual, 0., -15.);
+        go(visual, 0., PULL_OPEN * 2.);
+        lift(visual);
+        assert_eq!(user(visual), 1);
+        // A pull whose lift never came lets go at the next touch.
+        touch(visual);
+        go(visual, 0., 10.);
+        go(visual, 0., PULL_OPEN);
+        go(visual, PULL_STEP, 0.);
+        assert!(visual.debug_bounds("browse-user-picker").is_some());
+        touch(visual);
+        lift(visual);
+        assert_eq!(user(visual), 1);
+        assert!(visual.debug_bounds("browse-user-picker").is_none());
+        // Farther than a step past the last user: "New User", whose lift
+        // opens the form in the middle of the page.
+        window
+            .update(visual, |shell, window, cx| {
+                shell.browse_new_tab(Some("https://w.test/".into()), None, true, window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        touch(visual);
+        go(visual, 0., 10.);
+        go(visual, 0., PULL_OPEN);
+        assert!(visual.debug_bounds("browse-user-pick-new").is_some());
+        go(visual, 0., PULL_STEP);
+        assert_eq!(picked(visual), Some(2));
+        go(visual, 0., PULL_STEP * 1.2);
+        assert_eq!(picked(visual), Some(3));
+        lift(visual);
+        assert_eq!(user(visual), 1);
+        let form = visual.debug_bounds("browse-user-form").expect("the form");
+        let page = window
+            .update(visual, |shell, _, _| {
+                let pane = shell.workspace.browse.active.expect("a page");
+                shell.browse_live.pane_frames.borrow().get(&pane).copied()
+            })
+            .unwrap()
+            .expect("the page's frame");
+        let (form, page) = (form.center(), page.center());
+        assert!((form.x - page.x).abs() < px(30.), "{form:?} at {page:?}");
+        assert!((form.y - page.y).abs() < px(60.), "{form:?} at {page:?}");
+        window
+            .update(visual, |shell, window, cx| {
+                shell.close_browse_user_form(window, cx)
+            })
+            .unwrap();
+        visual.run_until_parked();
+        // With one user the panel still opens: "New User" after it.
+        window
+            .update(visual, |shell, window, cx| {
+                shell.browse_remove_user(2, window, cx).unwrap();
+                shell.browse_remove_user(1, window, cx).unwrap();
+            })
+            .unwrap();
+        visual.run_until_parked();
+        touch(visual);
+        go(visual, 0., 10.);
+        go(visual, 0., PULL_OPEN);
+        assert!(visual.debug_bounds("browse-user-picker").is_some());
+        assert!(visual.debug_bounds("browse-user-pick-new").is_some());
+        lift(visual);
+        assert!(visual.debug_bounds("browse-user-form").is_none());
     }
 }

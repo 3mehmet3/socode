@@ -176,12 +176,13 @@ impl Shell {
         self.workspace.mode == AppMode::Browser && self.settings.is_none()
     }
 
-    /// The places the rail rests at: the bar's modes, Browser once per
-    /// browser user (docs/native/modes.md §Switching).
+    /// The places the rail rests at: the bar's modes, Browser once as the
+    /// user on screen (docs/native/modes.md §Switching). Users are picked
+    /// by pulling Browser's sidebar down, not by swiping.
     pub(super) fn mode_stops(&self) -> Stops {
-        Stops::new(
+        Stops::with_user(
             &self.workspace.mode_bar.shown,
-            self.workspace.browse.user_count(),
+            self.workspace.browse.active_user(),
         )
     }
 
@@ -259,7 +260,9 @@ impl Shell {
         {
             self.finish_mode_swipe(window, cx);
         }
-        self.mode_moving()
+        // A pull down over Browser mode's sidebar (`shell/browse_users.rs`).
+        let pulling = self.settle_browse_pull(window, cx);
+        self.mode_moving() || pulling
     }
 
     /// How far into Browser mode the window is, 0 to 1, for its tint.
@@ -2700,7 +2703,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_swipe_stops_at_each_browser_user(cx: &mut TestAppContext) {
+    fn the_swipe_passes_browser_once_whatever_the_users(cx: &mut TestAppContext) {
         let (window, _) = browse_window(cx);
         let wheel = |dx: f32, phase: TouchPhase| ScrollWheelEvent {
             position: gpui::point(px(40.), px(300.)),
@@ -2716,82 +2719,34 @@ mod tests {
             }
             shell.mode_wheel(&wheel(0., TouchPhase::Ended), 220., window, cx);
         };
-        let (first, w) = window
+        window
             .update(cx, |shell, window, cx| {
                 shell.set_mode(AppMode::Browser, window, cx);
-                let first = shell.workspace.browse.today()[0];
                 let work = shell.browse_add_user("Work", BrowseTint::Blue, cx).unwrap();
-                assert_eq!(shell.mode_stops().len(), 3);
+                // Users are picked by pulling the sidebar down: the rail
+                // has Browser once.
+                assert_eq!(shell.mode_stops().len(), 2);
                 shell.browse_switch_user(work, window, cx).unwrap();
-                let w =
-                    shell.browse_new_tab(Some("https://w.test/".into()), None, true, window, cx);
-                shell.browse_switch_user(0, window, cx).unwrap();
-                // On to Work: still Browser mode, Work on screen.
+                assert_eq!(shell.mode_position(), 1.);
+                // Past Browser nothing is left: the user stays.
                 swipe(shell, -20., window, cx);
                 assert_eq!(shell.workspace.mode, AppMode::Browser);
                 assert_eq!(shell.workspace.browse.active_user(), work);
-                assert_eq!(shell.mode_position(), 2.);
-                // Past the last user nothing is left: it springs back.
-                swipe(shell, -20., window, cx);
-                assert_eq!(shell.workspace.browse.active_user(), work);
-                // Back to the first user, then to Dev.
-                swipe(shell, 20., window, cx);
-                assert_eq!(shell.workspace.browse.active_user(), 0);
-                assert_eq!(shell.workspace.browse.active, Some(first));
+                // Back to Dev, and in again to the same user.
                 swipe(shell, 20., window, cx);
                 assert_eq!(shell.workspace.mode, AppMode::Dev);
-                // The bar's button keeps the user on screen; a swipe from
-                // Dev comes to the first user.
-                shell.browse_switch_user(work, window, cx).unwrap();
-                shell.set_mode(AppMode::Browser, window, cx);
                 assert_eq!(shell.workspace.browse.active_user(), work);
-                assert_eq!(shell.mode_bar_position(), 1.);
-                shell.set_mode(AppMode::Dev, window, cx);
                 swipe(shell, -20., window, cx);
                 assert_eq!(shell.workspace.mode, AppMode::Browser);
-                assert_eq!(shell.workspace.browse.active_user(), 0);
-                (first, w)
-            })
-            .unwrap();
-        // Held between the two users, the rail draws both sidebars; the
-        // user on screen stays as it was.
-        window
-            .update(cx, |shell, window, cx| {
-                shell.mode_wheel(&wheel(0., TouchPhase::Started), 220., window, cx);
-                for _ in 0..4 {
-                    shell.mode_wheel(&wheel(-20., TouchPhase::Moved), 220., window, cx);
-                }
-                let position = shell.mode_position();
-                assert!(position > 1.2 && position < 2., "{position}");
-                assert_eq!(shell.mode_bar_position(), 1.);
-                assert_eq!(shell.browser_presence(), 1.);
-                let (from, to, toward) = shell.browse_tints_in_view();
-                assert_eq!((from, to), (BrowseTint::Violet, BrowseTint::Blue));
-                assert!(toward > 0.2 && toward < 1.);
-            })
-            .unwrap();
-        let visual = &mut VisualTestContext::from_window(window.into(), cx);
-        visual.run_until_parked();
-        assert!(visual.debug_bounds("mode-user-0").is_some());
-        assert!(visual.debug_bounds("mode-user-1").is_some());
-        for pane in [first, w] {
-            let row = Box::leak(format!("browse-tab-{pane}").into_boxed_str());
-            assert!(visual.debug_bounds(row).is_some(), "{row}");
-        }
-        window
-            .update(cx, |shell, window, cx| {
-                assert_eq!(shell.workspace.browse.active_user(), 0);
-                assert_eq!(shell.workspace.browse.active, Some(first));
-                assert!(shell.workspace.browse.model.active_space == 0);
-                shell.mode_wheel(&wheel(0., TouchPhase::Ended), 220., window, cx);
-                assert_eq!(shell.workspace.browse.active_user(), 1);
-                assert_eq!(shell.workspace.browse.active, Some(w));
+                assert_eq!(shell.workspace.browse.active_user(), work);
+                let (from, to, _) = shell.browse_tints_in_view();
+                assert_eq!((from, to), (BrowseTint::Blue, BrowseTint::Blue));
             })
             .unwrap();
     }
 
     #[gpui::test]
-    fn keys_and_dots_switch_users_and_the_form_makes_one(cx: &mut TestAppContext) {
+    fn keys_switch_users_and_the_form_makes_one(cx: &mut TestAppContext) {
         let (window, _) = browse_window(cx);
         window
             .update(cx, |shell, window, cx| {
@@ -2825,20 +2780,11 @@ mod tests {
                 assert_eq!(shell.workspace.browse.active_user(), 1);
             })
             .unwrap();
-        // A dot comes to its user in Browser mode.
+        // The bar has no marks for the users: they are picked by pulling
+        // the sidebar down.
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
-        let dot = visual
-            .debug_bounds("mode-user-0")
-            .expect("the first user's dot");
-        visual.simulate_click(dot.center(), gpui::Modifiers::default());
-        visual.run_until_parked();
-        window
-            .update(cx, |shell, _, _| {
-                assert_eq!(shell.workspace.mode, AppMode::Browser);
-                assert_eq!(shell.workspace.browse.active_user(), 0);
-            })
-            .unwrap();
+        assert!(visual.debug_bounds("mode-user-0").is_none());
         // The "+" opens the form.
         let add = visual
             .debug_bounds("mode-user-add")

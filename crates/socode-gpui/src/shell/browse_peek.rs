@@ -97,6 +97,18 @@ pub(super) struct BrowseLive {
     /// The user card at the sidebar's foot, which its menu and the email
     /// form open over.
     pub(super) user_card_anchor: AnchorSlot,
+    /// The user on screen's tab list, scrolled: a pull down from its top
+    /// opens the users' panel (`shell/browse_users.rs`, "Pulling down").
+    pub(super) tabs_scroll: gpui::ScrollHandle,
+    /// That pull, from the touch to the lift, and when its last event came.
+    pub(super) user_pull: Option<crate::modes::UserPull>,
+    pub(super) user_pull_at: Option<Instant>,
+    /// When its users' panel opened, and the user picked before the one
+    /// picked now with when that changed: for the panel's motion.
+    pub(super) user_pull_opened_at: Option<Instant>,
+    pub(super) user_pull_picked_at: Option<(usize, Instant)>,
+    /// The tabs sliding back up after the lift.
+    pub(super) user_pull_release: Option<crate::modes::PullRelease>,
 }
 
 /// Where things were drawn last, written by their elements while painting.

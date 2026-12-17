@@ -1529,6 +1529,226 @@ pub(crate) fn presence(index: usize, position: f32) -> f32 {
     (1. - (index as f32 - position).abs()).clamp(0., 1.)
 }
 
+// ---- Pulling the sidebar down: the users' panel ----
+
+/// A two-finger pull down from the top of Browser mode's sidebar, from the
+/// touch to the lift (docs/native/browser-dev.md, "Browser users"). First
+/// the tabs slide down after the fingers; past [`PULL_OPEN`] the users'
+/// panel opens over the sidebar with a click under the fingers, the user
+/// on screen picked. From there each [`PULL_STEP`] of travel, right or
+/// down (left or up: back), picks the next user, with a click, and the
+/// lift shows the user picked. A little farther than a step past the
+/// last user ([`PULL_NEW_GAP`]) is "New User", which the lift opens. Only a gesture that starts with the list at
+/// its top and moves down first is a pull; any other is the list's (or
+/// the rail's).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct UserPull {
+    /// Travel before the axis is settled.
+    dx: f32,
+    dy: f32,
+    /// `Some(true)` once it is a pull, `Some(false)` once it is not.
+    pulling: Option<bool>,
+    /// The users in the panel, and the one on screen.
+    count: usize,
+    start: usize,
+    /// How far the fingers went down before the panel opened.
+    pull: f32,
+    /// The panel is open.
+    open: bool,
+    /// Finger travel since the panel opened (positive: right or down),
+    /// held to the ends so a turn back answers at once.
+    travel: f32,
+    /// The user picked.
+    picked: usize,
+}
+
+/// What a step of travel did to a pull.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PullStep {
+    /// The event is the pull's, not the list's.
+    pub taken: bool,
+    /// The panel opened with this step.
+    pub opened: bool,
+    /// Another user (or "New User") is picked: the moment for a click
+    /// under the fingers.
+    pub moved: bool,
+}
+
+/// Finger travel down that opens the users' panel.
+pub(crate) const PULL_OPEN: f32 = 70.;
+/// Finger travel from one user to the next once it is open.
+pub(crate) const PULL_STEP: f32 = 80.;
+/// Past the half-way line between two users, this much more of a step
+/// before the next is picked, so a hand on the line does not flicker.
+const PULL_HYSTERESIS: f32 = 0.12;
+/// How far past the last user "New User" sits, in steps: a little more
+/// travel than from one user to the next.
+pub(crate) const PULL_NEW_GAP: f32 = 1.6;
+/// The farthest the tabs slide down, however far the pull.
+const PULL_SLIDE: f32 = 96.;
+
+impl UserPull {
+    /// A touch over the sidebar of `count` users, `start` on screen;
+    /// `at_top`: its list is scrolled to the top. Elsewhere in the list
+    /// the touch is never a pull. One user is enough: the panel offers
+    /// "New User" after it.
+    pub(crate) fn new(at_top: bool, count: usize, start: usize) -> Self {
+        let start = start.min(count.saturating_sub(1));
+        Self {
+            dx: 0.,
+            dy: 0.,
+            pulling: (!at_top || count == 0).then_some(false),
+            count,
+            start,
+            pull: 0.,
+            open: false,
+            travel: 0.,
+            picked: start,
+        }
+    }
+
+    /// Adds a step of travel (`dx` positive: fingers right; `dy`: down).
+    pub(crate) fn travel(&mut self, dx: f32, dy: f32) -> PullStep {
+        match self.pulling {
+            Some(false) => return PullStep::default(),
+            Some(true) => {}
+            None => {
+                self.dx += dx;
+                self.dy += dy;
+                if self.dx.abs() + self.dy.abs() < AXIS_SLOP {
+                    return PullStep::default();
+                }
+                // Down, and plainly more down than sideways: a sideways
+                // one is the rail's, an upward one the list's.
+                let pull = self.dy > 0. && self.dy > self.dx.abs() * 1.3;
+                self.pulling = Some(pull);
+                if !pull {
+                    return PullStep::default();
+                }
+                return self.pull_down(self.dy);
+            }
+        }
+        if !self.open {
+            return self.pull_down(dy);
+        }
+        let start = self.start as f32;
+        let end = self.place(self.count);
+        self.travel = (self.travel + dx + dy).clamp(-start * PULL_STEP, (end - start) * PULL_STEP);
+        let at = start + self.travel / PULL_STEP;
+        let before = self.picked;
+        // Past the half-way line to a neighbour, and a little more.
+        loop {
+            let here = self.place(self.picked);
+            if self.picked < self.count
+                && at > (here + self.place(self.picked + 1)) / 2. + PULL_HYSTERESIS
+            {
+                self.picked += 1;
+            } else if self.picked > 0
+                && at < (here + self.place(self.picked - 1)) / 2. - PULL_HYSTERESIS
+            {
+                self.picked -= 1;
+            } else {
+                break;
+            }
+        }
+        let moved = self.picked != before;
+        PullStep {
+            taken: true,
+            opened: false,
+            moved,
+        }
+    }
+
+    /// The tabs follow the fingers down until the panel opens.
+    fn pull_down(&mut self, dy: f32) -> PullStep {
+        self.pull = (self.pull + dy).max(0.);
+        let opened = self.pull >= PULL_OPEN;
+        self.open = opened;
+        PullStep {
+            taken: true,
+            opened,
+            moved: false,
+        }
+    }
+
+    /// The gesture is a pull: the tabs slide, or the panel is open.
+    pub(crate) fn pulling(&self) -> bool {
+        self.pulling == Some(true)
+    }
+
+    /// The users' panel is open.
+    pub(crate) fn open(&self) -> bool {
+        self.open
+    }
+
+    /// The user picked: the one on screen until the fingers move on;
+    /// past the last, `count` for "New User".
+    pub(crate) fn picked(&self) -> usize {
+        self.picked
+    }
+
+    /// "New User" is picked: the lift opens the New Browser User form.
+    pub(crate) fn new_user(&self) -> bool {
+        self.picked == self.count
+    }
+
+    /// Where row `ix` sits along the travel, in steps: the users one step
+    /// apart, "New User" farther past the last.
+    fn place(&self, ix: usize) -> f32 {
+        if ix < self.count {
+            ix as f32
+        } else {
+            self.count.saturating_sub(1) as f32 + PULL_NEW_GAP
+        }
+    }
+
+    /// How far toward opening the panel, 0 to 1.
+    pub(crate) fn progress(&self) -> f32 {
+        (self.pull / PULL_OPEN).clamp(0., 1.)
+    }
+
+    /// How far down the tabs have slid: after the fingers, giving way more
+    /// and more as they near [`PULL_SLIDE`]; held where it was once the
+    /// panel opens.
+    pub(crate) fn slide(&self) -> f32 {
+        if !self.pulling() {
+            return 0.;
+        }
+        PULL_SLIDE * (1. - 1. / (self.pull / PULL_SLIDE * 1.4 + 1.))
+    }
+}
+
+/// The tabs sliding back up after the lift, from `from` points down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PullRelease {
+    from: f32,
+    started: Instant,
+}
+
+const PULL_RELEASE_MOTION: Duration = Duration::from_millis(240);
+
+impl PullRelease {
+    pub(crate) fn new(from: f32, now: Instant) -> Self {
+        Self { from, started: now }
+    }
+
+    /// How far down the tabs are at `now`, and whether they are back.
+    pub(crate) fn at(&self, now: Instant) -> (f32, bool) {
+        let t = now.saturating_duration_since(self.started).as_secs_f32()
+            / PULL_RELEASE_MOTION.as_secs_f32();
+        if t >= 1. {
+            (0., true)
+        } else {
+            (self.from * (1. - ease_out(t)), false)
+        }
+    }
+}
+
+/// `0` to `1` over `motion` since `since`, easing out.
+pub(crate) fn eased_since(since: Instant, now: Instant, motion: Duration) -> f32 {
+    ease_out(now.saturating_duration_since(since).as_secs_f32() / motion.as_secs_f32())
+}
+
 // ---- Stops: the bar's modes, Browser once per browser user ----
 
 /// A place the rail rests at: a mode of the bar, and for Browser one of
@@ -1571,6 +1791,19 @@ impl Stops {
             }
         }
         Self { stops, places }
+    }
+
+    /// The rail's stops since users are picked by pulling the sidebar
+    /// down ([`UserPull`]): the bar's modes, Browser once, as the user on
+    /// screen (`active`). A sideways swipe moves between modes only.
+    pub(crate) fn with_user(bar: &[AppMode], active: usize) -> Self {
+        let mut stops = Self::new(bar, 1);
+        for stop in &mut stops.stops {
+            if stop.user.is_some() {
+                stop.user = Some(active);
+            }
+        }
+        stops
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -1643,18 +1876,6 @@ impl Stops {
             (None, None) => None,
         }
     }
-
-    /// How much user `user`'s dot on the bar is filled at `position`, with
-    /// `active` the user on screen: the presence of its stop, and away from
-    /// Browser mode the user on screen's.
-    pub(crate) fn user_weight(&self, user: usize, active: usize, position: f32) -> f32 {
-        let own = self
-            .index(AppMode::Browser, user)
-            .filter(|ix| self.stops[*ix].user == Some(user))
-            .map_or(0., |ix| presence(ix, position));
-        let away = 1. - self.browser(position);
-        (own + if user == active { away } else { 0. }).clamp(0., 1.)
-    }
 }
 
 /// The next (`step` 1) or previous (-1) of `count` users from `from`,
@@ -1706,6 +1927,111 @@ impl BrowseTint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pull_slides_the_tabs_then_opens_the_panel_and_steps_through_users() {
+        let mut pull = UserPull::new(true, 3, 1);
+        // Within the slop nothing is decided, nor taken.
+        assert_eq!(pull.travel(0., 3.), PullStep::default());
+        assert!(!pull.pulling());
+        // Down: the tabs follow, the panel not yet open.
+        let step = pull.travel(0.5, 6.);
+        assert!(step.taken && !step.opened && !step.moved);
+        assert!(pull.pulling() && !pull.open());
+        assert!(pull.slide() > 0. && pull.progress() < 1.);
+        let mut steps = 0;
+        while !pull.travel(0., 10.).opened {
+            steps += 1;
+            assert!(steps < 10, "never opened");
+        }
+        assert!(pull.open());
+        assert_eq!(pull.picked(), 1);
+        // Held where it was once open, and never past its farthest.
+        let slide = pull.slide();
+        assert!(slide < PULL_SLIDE);
+        // Half a step and a little: still the user on screen.
+        assert!(!pull.travel(0., PULL_STEP * 0.55).moved);
+        assert_eq!(pull.picked(), 1);
+        assert_eq!(pull.slide(), slide);
+        // On (right): the next user, once.
+        assert!(pull.travel(PULL_STEP * 0.1, 0.).moved);
+        assert_eq!(pull.picked(), 2);
+        assert!(!pull.new_user());
+        // A step past the last is not yet "New User": a little more is.
+        assert!(!pull.travel(0., PULL_STEP).moved);
+        assert_eq!(pull.picked(), 2);
+        assert!(pull.travel(0., PULL_STEP * 0.3).moved);
+        assert!(pull.new_user());
+        assert_eq!(pull.picked(), 3);
+        // Past it nothing moves, and a turn back answers at once.
+        assert!(!pull.travel(PULL_STEP * 5., 0.).moved);
+        assert!(pull.travel(-PULL_STEP * 0.95, 0.).moved);
+        assert_eq!(pull.picked(), 2);
+        assert!(pull.travel(-PULL_STEP * 1.3, 0.).moved);
+        assert_eq!(pull.picked(), 1);
+        assert!(pull.travel(0., -PULL_STEP).moved);
+        assert_eq!(pull.picked(), 0);
+        assert!(!pull.travel(0., -PULL_STEP * 5.).moved);
+        assert_eq!(pull.picked(), 0);
+    }
+
+    #[test]
+    fn a_short_pull_never_opens_and_its_tabs_slide_back() {
+        let mut pull = UserPull::new(true, 2, 0);
+        pull.travel(0., 30.);
+        pull.travel(0., -50.);
+        assert!(pull.pulling() && !pull.open());
+        assert_eq!(pull.slide(), 0.);
+        let now = Instant::now();
+        let release = PullRelease::new(40., now);
+        assert_eq!(release.at(now), (40., false));
+        let (mid, done) = release.at(now + Duration::from_millis(120));
+        assert!(!done && mid > 0. && mid < 40.);
+        assert_eq!(release.at(now + Duration::from_millis(400)), (0., true));
+    }
+
+    #[test]
+    fn only_a_downward_pull_from_the_top_is_a_pull() {
+        // The list scrolled down: its own scroll.
+        let mut pull = UserPull::new(false, 2, 0);
+        assert!(!pull.travel(0., 40.).taken);
+        assert!(!pull.pulling());
+        // One user: a pull, with "New User" after it.
+        let mut pull = UserPull::new(true, 1, 0);
+        assert!(pull.travel(0., 10.).taken);
+        pull.travel(0., PULL_OPEN);
+        assert!(pull.open() && !pull.new_user());
+        assert!(pull.travel(0., PULL_STEP * 0.95).moved);
+        assert!(pull.new_user());
+        // No users: nothing.
+        assert!(!UserPull::new(true, 0, 0).travel(0., 40.).taken);
+        // Up first: the list's, also when it comes back down.
+        let mut pull = UserPull::new(true, 2, 0);
+        assert!(!pull.travel(0., -10.).taken);
+        assert!(!pull.travel(0., 200.).taken);
+        assert_eq!(pull.picked(), 0);
+        // Sideways: the rail's.
+        let mut pull = UserPull::new(true, 2, 0);
+        assert!(!pull.travel(-12., 4.).taken);
+        assert!(!pull.travel(0., 200.).taken);
+    }
+
+    #[test]
+    fn the_rail_has_one_browser_stop_as_the_user_on_screen() {
+        let bar = [AppMode::Dev, AppMode::Browser, AppMode::Sprint];
+        let stops = Stops::with_user(&bar, 2);
+        assert_eq!(stops.len(), 3);
+        assert_eq!(
+            stops.get(1),
+            Some(Stop {
+                mode: AppMode::Browser,
+                user: Some(2)
+            })
+        );
+        assert_eq!(stops.index(AppMode::Browser, 2), Some(1));
+        assert_eq!(stops.index(AppMode::Browser, 0), Some(1));
+        assert_eq!(stops.users_between(1.), Some((2, 2, 0.)));
+    }
 
     #[test]
     fn a_new_users_sign_in_fills_in_its_address() {
@@ -2285,13 +2611,6 @@ mod tests {
         assert_eq!(stops.browser(2.5), 0.5);
         assert_eq!(stops.users_between(3.), None);
         assert_eq!(Stops::new(&[AppMode::Dev], 2).users_between(0.), None);
-        // The dots: the stop's own, and away from Browser the user on screen's.
-        assert_eq!(stops.user_weight(1, 1, 0.), 1.);
-        assert_eq!(stops.user_weight(0, 1, 0.), 0.);
-        assert_eq!(stops.user_weight(0, 1, 0.5), 0.5);
-        assert_eq!(stops.user_weight(1, 1, 0.5), 0.5);
-        assert_eq!(stops.user_weight(0, 1, 1.75), 0.25);
-        assert_eq!(stops.user_weight(1, 1, 1.75), 0.75);
         // Two users' washes cross over without a dip.
         let (top, _) = BrowseTint::Violet.wash_toward(BrowseTint::Teal, 0.5, 1., false);
         let (violet, _) = BrowseTint::Violet.wash(1., false);
