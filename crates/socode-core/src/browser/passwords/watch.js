@@ -2,7 +2,10 @@
 // every document of a page, apart from the page's own scripts, which can
 // neither see nor call it. It reports through the world's binding:
 //
-//   {t:"focus", kind:"username"|"password", field, rect, top}
+//   {t:"focus", kind:"username"|"password", field, rect, top,
+//    formPassword, autocomplete, url}    formPassword: the field's form
+//                                         (or the formless fields) has a
+//                                         password field, shown or not
 //   {t:"blur", field}
 //   {t:"submit", url, username, password} a form was sent with a password
 //   {t:"username", url, username}         a user name was sent on its own
@@ -201,12 +204,20 @@
     var el = event.composedPath ? event.composedPath()[0] : event.target;
     if (!isInput(el)) return;
     var kind = isPassword(el) ? "password" : null;
+    var group = null;
     if (!kind && isTexty(el)) {
-      var parsed = parse(groupOf(el));
-      if (parsed.username === el) kind = "username";
+      group = groupOf(el);
+      if (parse(group).username === el) kind = "username";
     }
     if (!kind) return;
-    send({ t: "focus", kind: kind, field: token(el), rect: rectOf(el), top: top });
+    // A two-step sign-in keeps its password field hidden: any counts.
+    var formPassword = kind === "password" || group.inputs.some(isPassword);
+    send({
+      t: "focus", kind: kind, field: token(el), rect: rectOf(el), top: top,
+      formPassword: formPassword,
+      autocomplete: (el.getAttribute("autocomplete") || "").toLowerCase(),
+      url: location.href,
+    });
   }, true);
   addEventListener("focusout", function (event) {
     var el = event.composedPath ? event.composedPath()[0] : event.target;

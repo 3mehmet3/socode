@@ -66,10 +66,14 @@ With two users or more, Browser's button on the bar carries a dot per user
 after its label, the user on screen filled with its colour (as far as the
 rail is on it); a dot's tooltip names its user. A "+" after the dots
 (under the pointer only while there is one user) and **New Browser User…**
-in the button's menu open a form over the button: a name, a colour, Create
-(`shell/browse_users.rs`; in Browser mode it draws in the child window,
-§Overlays). Create makes the user (`Shell::browse_add_user`) and switches to
-it. The compact rail shows the dots alone, under Browser's icon.
+in the button's menu open a form over the button: a name, a colour, an
+optional email, Create (`shell/browse_users.rs`; in Browser mode it draws
+in the child window, §Overlays). Create makes the user
+(`Shell::browse_add_user`) and switches to it, on one tab, selected: with
+an email, its mail's sign-in with the address filled in
+(`Shell::browse_open_sign_in`, `modes::sign_in_url`); without, a new tab,
+the one ⌘T opens (`Shell::browse_open_user_tab`). The compact rail shows
+the dots alone, under Browser's icon.
 
 Settings cover every mode. Picking a mode closes them.
 
@@ -592,7 +596,7 @@ user's pages only: the shell sets it on each page
 change. Project pages, agents' included, get none, and nothing below ever
 sends the address to a site before the user clicks (`browser/sign_in.rs`).
 
-- **Google sites.** When a page commits on `google.com` (`www.`), Gmail,
+- **Google sites.** For any address but Outlook's: when a page commits on `google.com` (`www.`), Gmail,
   Drive, Docs, Calendar, Meet, Photos, Keep, Contacts, `youtube.com`
   (`www.`, `m.`) or YouTube Music over https, and the user's profile has no
   Google session, a bar over the page (where Save password shows) asks
@@ -606,13 +610,35 @@ sends the address to a site before the user clicks (`browser/sign_in.rs`).
   YouTube, which takes the session over there; `modes::google_sign_in_url`).
   **Not now** keeps the bar away from that site for that user until the app
   quits. The sign-in pages (`accounts.google.com`, `accounts.youtube.com`)
-  and other Google hosts never show it. Outlook addresses
-  (`modes::outlook_address`) are Microsoft accounts, whose signed-in state
-  has no simple test in cookies: they get no bar.
+  and other Google hosts never show it.
+- **Microsoft sites.** Outlook addresses (`modes::outlook_address`:
+  `outlook.com`, `hotmail.com`, `live.com`, `msn.com`) are Microsoft
+  accounts, offered the same bar on Outlook (`outlook.live.com`,
+  `outlook.office.com`, `outlook.office365.com`), Microsoft's sign-in pages
+  (`login.live.com`, `login.microsoftonline.com`) and the account pages
+  (`account.microsoft.com`), over https. Their session has no simple cookie
+  test, so the committed address decides (`sign_in::microsoft_signed_in`):
+  Outlook's pages are signed in but its front door (`/`, `/owa/`), as a
+  signed-out visit to the mail goes on to a sign-in page; the account
+  pages are signed in but their signed-out landing (`/account`); a sign-in
+  page asks where a sign-in starts (`login.srf`, `oauth20_authorize.srf`,
+  OAuth's `…/authorize`, SAML, WS-Federation) unless its `login_hint` or
+  `username` already is the address; sign-out pages never ask. **Sign
+  in** loads the sign-in page again with `login_hint=` the address, Outlook's
+  mail with the hint (as a new user's sign-in), or, from the account pages,
+  `login.live.com` with the hint. **Not now** works as on Google's.
 - **Other sites' sign-in forms.** When a user name field the password
   watcher recognises gets the focus on a site with no saved login, the
   address field shows "Fill as <email>" where "Fill as …" shows for saved
-  logins. A click fills the email into that field only, never a password;
+  logins, but only in a sign-in form (`sign_in::sign_in_form`): the field's
+  form (or, outside any form, the document's formless fields) has a
+  password field, shown or not (a two-step sign-in hides it); the field
+  says `autocomplete="username"`; or its frame is a sign-in page by its
+  address (Google's and Microsoft's sign-in hosts, or a path part with
+  `login`, `signin`, `sign-in`, `sign_in`, `log-in`, `logon` or `auth`
+  but not `author`). A newsletter's email box gets nothing. The watcher
+  reports what decides it with the focus (`formPassword`, `autocomplete`,
+  `url`). A click fills the email into that field only, never a password;
   saved logins, when the site has any, are offered instead. It shows even
   with the password manager off.
 

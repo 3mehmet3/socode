@@ -12,7 +12,9 @@
 //!   the address bar lists the site's logins to fill too.
 //! - On a site without saved logins, a browser user's user name field
 //!   offers the user's email instead ("Fill as <email>", `browser/sign_in.rs`):
-//!   the user name only, never a password, and only on a click.
+//!   the user name only, never a password, only on a click, and only in
+//!   a sign-in form (a password field in its form, `autocomplete=
+//!   "username"`, or a sign-in page), never a newsletter's email box.
 //! - Agents fill saved logins through `browser_fill_login` and never see
 //!   them: [`BrowserPage::agent_secrets`] is what their answers mask.
 //!
@@ -57,6 +59,12 @@ struct Focused {
     context: i64,
     field: String,
     kind: FieldKind,
+    /// What says whether it is a sign-in form's
+    /// ([`super::sign_in::sign_in_form`]): its form has a password field,
+    /// its `autocomplete`, its document's address.
+    form_password: bool,
+    autocomplete: String,
+    url: String,
 }
 
 #[derive(Default)]
@@ -123,7 +131,14 @@ impl BrowserPage {
         let Report { context, signal } = report;
         let now = socode_core::time::now_ms();
         let verdict = match signal {
-            Signal::Focus { field, kind, .. } => {
+            Signal::Focus {
+                field,
+                kind,
+                form_password,
+                autocomplete,
+                url,
+                ..
+            } => {
                 // A browser user's email is offered even with the password
                 // manager off.
                 if (vaults::password_manager_enabled(cx) || self.user_email().is_some())
@@ -133,6 +148,9 @@ impl BrowserPage {
                         context,
                         field,
                         kind,
+                        form_password,
+                        autocomplete,
+                        url,
                     });
                     self.passwords.fill_error = None;
                     cx.notify();
@@ -473,12 +491,19 @@ impl BrowserPage {
     }
 
     /// The browser user's email the focused user name field may be filled
-    /// with ([`super::sign_in::offers_email_fill`]).
+    /// with ([`super::sign_in::offers_email_fill`]): only a sign-in form's
+    /// (its frame's address, else the page's).
     fn email_to_fill(&self, cx: &mut App) -> Option<String> {
         let focus = self.passwords.focus.as_ref()?;
         let email = self.user_email()?;
+        let url = if focus.url.is_empty() {
+            &self.url
+        } else {
+            &focus.url
+        };
         super::sign_in::offers_email_fill(
             focus.kind == FieldKind::Username,
+            super::sign_in::sign_in_form(url, focus.form_password, &focus.autocomplete),
             Some(email),
             self.site_logins(cx).len(),
             Self::site_logins_known(cx),
@@ -1105,7 +1130,7 @@ mod tests {
     ) {
         cx.update(vaults::open_for_test);
         let page = page("https://b.test/login", cx);
-        let focus = |kind| {
+        let field = |kind, form_password, autocomplete: &str, url: &str| {
             report(
                 1,
                 Signal::Focus {
@@ -1113,14 +1138,37 @@ mod tests {
                     field: "f1".into(),
                     rect: Default::default(),
                     top: true,
+                    form_password,
+                    autocomplete: autocomplete.into(),
+                    url: url.into(),
                 },
             )
         };
+        let focus = |kind| field(kind, true, "", "https://b.test/login");
         page.update(cx, |page, cx| {
             page.password_report_for_test(focus(FieldKind::Username), cx);
             assert_eq!(page.email_to_fill(cx), None, "a project's page has none");
             page.set_user_email(Some("me@gmail.com".into()), cx);
             assert_eq!(page.email_to_fill(cx).as_deref(), Some("me@gmail.com"));
+            // Only a sign-in form's field: not a newsletter's email box.
+            let news = "https://b.test/blog";
+            page.password_report_for_test(field(FieldKind::Username, false, "email", news), cx);
+            assert_eq!(page.email_to_fill(cx), None);
+            // Its form has a password field, it holds a user name, or its
+            // frame is a sign-in page.
+            for (form_password, autocomplete, url) in [
+                (true, "email", news),
+                (false, "username", news),
+                (false, "", "https://login.live.com/login.srf"),
+                (false, "", "https://b.test/users/sign_in"),
+            ] {
+                let signal = field(FieldKind::Username, form_password, autocomplete, url);
+                page.password_report_for_test(signal, cx);
+                assert!(page.email_to_fill(cx).is_some(), "{url} {autocomplete}");
+            }
+            // A frame without its address is read by the page's.
+            page.password_report_for_test(field(FieldKind::Username, false, "", ""), cx);
+            assert!(page.email_to_fill(cx).is_some(), "the page is b.test/login");
             // Never into a password field.
             page.password_report_for_test(focus(FieldKind::Password), cx);
             assert_eq!(page.email_to_fill(cx), None);

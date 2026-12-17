@@ -38,11 +38,18 @@ pub enum FieldKind {
 pub enum Signal {
     /// A user name or password field got the focus; `rect` is in CSS
     /// pixels of its frame's viewport (`top`: the page's own frame).
+    /// `form_password`: its form (or, outside any form, the document's
+    /// formless fields) has a password field, shown or not;
+    /// `autocomplete` is the field's attribute, lowercased; `url` its
+    /// document's address.
     Focus {
         kind: FieldKind,
         field: String,
         rect: Rect,
         top: bool,
+        form_password: bool,
+        autocomplete: String,
+        url: String,
     },
     Blur {
         field: String,
@@ -87,6 +94,9 @@ pub fn parse(payload: &str) -> Option<Signal> {
             field: text("field"),
             rect: serde_json::from_value(v["rect"].clone()).unwrap_or_default(),
             top: v["top"].as_bool().unwrap_or(false),
+            form_password: v["formPassword"].as_bool().unwrap_or(false),
+            autocomplete: text("autocomplete"),
+            url: text("url"),
         },
         "blur" => Signal::Blur {
             field: text("field"),
@@ -402,7 +412,24 @@ mod tests {
                     width: 3.,
                     height: 4.
                 },
-                top: true
+                top: true,
+                form_password: false,
+                autocomplete: String::new(),
+                url: String::new(),
+            })
+        );
+        assert_eq!(
+            parse(
+                r#"{"t":"focus","kind":"username","field":"f2","top":false,"formPassword":true,"autocomplete":"username","url":"https://a.test/login"}"#
+            ),
+            Some(Signal::Focus {
+                kind: FieldKind::Username,
+                field: "f2".into(),
+                rect: Rect::default(),
+                top: false,
+                form_password: true,
+                autocomplete: "username".into(),
+                url: "https://a.test/login".into(),
             })
         );
         assert_eq!(
