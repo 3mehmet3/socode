@@ -620,6 +620,10 @@ impl SettingsView {
             self.close_management(window, cx);
             return true;
         }
+        if self.dismiss_password_form(cx) {
+            window.focus(&self.focus, cx);
+            return true;
+        }
         if self.skill_preview.take().is_some() {
             window.focus(&self.skill_filter.read(cx).focus_handle(cx), cx);
             cx.notify();

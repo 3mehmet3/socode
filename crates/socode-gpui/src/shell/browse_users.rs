@@ -693,7 +693,8 @@ impl Shell {
     }
 
     /// The card's menu: the users, the one on screen checked; its email's
-    /// sign-in and the email itself; a new user and Settings' users.
+    /// sign-in, the email itself and its saved passwords; a new user and
+    /// Settings' users.
     pub(super) fn browse_user_menu(&self) -> (SharedString, Vec<MenuItem>, f32, MenuStyle) {
         let browse = &self.workspace.browse;
         let active = browse.active_user();
@@ -725,6 +726,7 @@ impl Shell {
             )
             .into(),
         );
+        items.push(MenuAction::new("passwords", "Passwords…").into());
         items.push(MenuItem::Separator);
         items.push(MenuAction::new("new-user", "New Browser User…").into());
         items.push(MenuAction::new("manage", "Manage Users…").into());
@@ -746,6 +748,17 @@ impl Shell {
             "new-user" => {
                 let anchor = self.browse_live.user_card_anchor.clone();
                 self.open_user_form(None, anchor, window, cx);
+            }
+            "passwords" => {
+                let Some(user) = self.workspace.browse.user(active) else {
+                    return;
+                };
+                self.open_settings(crate::settings::Section::Browser, window, cx);
+                if let Some(settings) = self.settings.clone() {
+                    settings.update(cx, |view, cx| {
+                        view.open_browser_passwords_of(user.profile, cx)
+                    });
+                }
             }
             "manage" => {
                 self.open_settings(crate::settings::Section::Browser, window, cx);
@@ -1366,6 +1379,7 @@ mod tests {
                         format!("{first} (on)").as_str(),
                         "-",
                         "Add Email…",
+                        "Passwords…",
                         "-",
                         "New Browser User…",
                         "Manage Users…",
@@ -1434,6 +1448,13 @@ mod tests {
                 // Manage Users opens Settings at the users.
                 shell.run_browse_user_menu("manage", window, cx);
                 assert!(shell.settings.is_some());
+                // Passwords opens Settings at the passwords of the user on screen.
+                shell.run_browse_user_menu("passwords", window, cx);
+                let settings = shell.settings.clone().unwrap();
+                assert_eq!(
+                    settings.read(cx).password_filter_for_test(),
+                    Some("user-profile-2".into())
+                );
             })
             .unwrap();
     }
