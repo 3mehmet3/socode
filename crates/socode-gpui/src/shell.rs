@@ -9028,7 +9028,7 @@ impl Render for Shell {
             )
             .children(
                 (!self.browse_overlay_wanted())
-                    .then(|| self.browse_user_form_layer(cx))
+                    .then(|| self.browse_user_form_layer(window, cx))
                     .flatten(),
             )
             .children(self.drag_ghost(cx))

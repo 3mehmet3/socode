@@ -1575,15 +1575,15 @@ pub(crate) struct PullStep {
 }
 
 /// Finger travel down that opens the users' panel.
-pub(crate) const PULL_OPEN: f32 = 70.;
+pub(crate) const PULL_OPEN: f32 = 52.;
 /// Finger travel from one user to the next once it is open.
-pub(crate) const PULL_STEP: f32 = 80.;
+pub(crate) const PULL_STEP: f32 = 48.;
 /// Past the half-way line between two users, this much more of a step
 /// before the next is picked, so a hand on the line does not flicker.
 const PULL_HYSTERESIS: f32 = 0.12;
 /// How far past the last user "New User" sits, in steps: a little more
 /// travel than from one user to the next.
-pub(crate) const PULL_NEW_GAP: f32 = 1.6;
+pub(crate) const PULL_NEW_GAP: f32 = 1.4;
 /// The farthest the tabs slide down, however far the pull.
 const PULL_SLIDE: f32 = 96.;
 

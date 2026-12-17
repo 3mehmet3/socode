@@ -299,7 +299,7 @@ impl Shell {
     /// press, the pages' popovers, the Command Bar, and the open menu.
     pub(super) fn browse_overlay_content(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.browse_overlay_wanted() {
@@ -329,7 +329,7 @@ impl Shell {
                 .child(veil)
                 .children(popovers)
                 .children(self.browse_command_bar_layer(cx))
-                .children(self.browse_user_form_layer(cx))
+                .children(self.browse_user_form_layer(window, cx))
                 .children(self.menu_layer(cx))
                 .into_any_element(),
         )

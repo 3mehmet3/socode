@@ -259,13 +259,7 @@ impl Shell {
             .max()
             .unwrap_or(0);
         let need = LABEL_MIN + longest.saturating_sub(7) as f32 * LABEL_CHAR;
-        // Browser's button also holds its users' dots and the "+".
-        let users_width = if shown.contains(&AppMode::Browser) {
-            self.mode_bar_users_width(compact)
-        } else {
-            0.
-        };
-        let labels = !compact && slot >= need + users_width;
+        let labels = !compact && slot >= need;
         let browser_on = self.browser_mode();
         let buttons = shown.iter().copied().enumerate().map(|(ix, mode)| {
             let on = presence(ix, position);
@@ -300,12 +294,10 @@ impl Shell {
                         .overflow_hidden()
                         .child(div().min_w_0().truncate().child(mode.label()))
                 })
-                // Browser's users: a dot each, and the "+" for a new one
-                // (shell/browse_users.rs); the form opens over the button.
+                // The New Browser User form, from the mode's menu, opens
+                // over the button (shell/browse_users.rs).
                 .when(mode == AppMode::Browser, |d| {
-                    d.group("mode-browser")
-                        .child(self.browse_live.user_anchor.probe())
-                        .children(self.mode_bar_users(compact, cx))
+                    d.child(self.browse_live.user_anchor.probe())
                 })
                 // A pinned plugin mode whose plugin is missing: greyed.
                 .when(crate::plugin_views::surfaces::unavailable(mode), |d| {

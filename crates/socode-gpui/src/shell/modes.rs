@@ -2785,11 +2785,14 @@ mod tests {
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
         assert!(visual.debug_bounds("mode-user-0").is_none());
-        // The "+" opens the form.
-        let add = visual
-            .debug_bounds("mode-user-add")
-            .expect("the + for a new user");
-        visual.simulate_click(add.center(), gpui::Modifiers::default());
+        // No "+" beside Browser: its icon and label alone, in the middle;
+        // the mode's menu opens the form.
+        assert!(visual.debug_bounds("mode-user-add").is_none());
+        window
+            .update(visual, |shell, window, cx| {
+                shell.run_mode_menu(AppMode::Browser, "new-user", window, cx)
+            })
+            .unwrap();
         visual.run_until_parked();
         assert!(visual.debug_bounds("browse-user-form").is_some());
     }

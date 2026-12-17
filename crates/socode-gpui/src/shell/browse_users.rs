@@ -12,13 +12,10 @@ use gpui::{FocusHandle, ScrollDelta, ScrollWheelEvent, TouchPhase};
 use socode_browser::profiles::UserProfileId;
 use std::time::{Duration, Instant};
 
-/// The "+"'s room on the bar; a row's height.
-const ADD_SLOT: f32 = 13.;
-const ROW_HEIGHT: f32 = 16.;
 /// The form's width and its colour swatches.
-const FORM_WIDTH: f32 = 296.;
+const FORM_WIDTH: f32 = 328.;
 /// The form's picture of the user: its initial on its colour.
-const PREVIEW: f32 = 36.;
+const PREVIEW: f32 = 40.;
 const SWATCH: f32 = 22.;
 /// The user card's height and its avatar.
 const CARD_HEIGHT: f32 = 40.;
@@ -39,7 +36,9 @@ pub(super) struct UserForm {
     /// sidebar's user card.
     anchor: AnchorSlot,
     /// Opened from the users' panel: the middle of the page on screen,
-    /// which the form is centred on instead.
+    /// which the form is centred on instead, in the screen's points (not
+    /// a window's pixels: the child window Browser mode draws it in has no
+    /// interface scale, the main window has).
     center: Option<Point<Pixels>>,
     _events: Vec<Subscription>,
 }
@@ -60,59 +59,6 @@ pub(super) fn mail_name(email: &str) -> &'static str {
 }
 
 impl Shell {
-    // ---- The mode bar's "+" ----
-
-    /// The room the "+" takes beside Browser's label.
-    pub(super) fn mode_bar_users_width(&self, compact: bool) -> f32 {
-        if compact { 0. } else { ADD_SLOT + 2. }
-    }
-
-    /// The "+" Browser's button carries for a new user, shown under the
-    /// pointer. The users have no marks on the bar: they are picked by
-    /// pulling the sidebar down (the users' panel, "Pulling down").
-    pub(super) fn mode_bar_users(
-        &self,
-        compact: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if compact {
-            return None;
-        }
-        let add = div()
-            .id("mode-user-add")
-            .debug_selector(|| "mode-user-add".into())
-            .role(Role::Button)
-            .aria_label("New Browser User")
-            .cursor_pointer()
-            .w(px(ADD_SLOT))
-            .h(px(ROW_HEIGHT))
-            .flex_shrink_0()
-            .rounded(px(3.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(content(0.45))
-            .hover(|s| s.bg(content(0.08)).text_color(content(0.9)))
-            .opacity(0.)
-            .group_hover("mode-browser", |s| s.opacity(1.))
-            .tooltip(crate::theme::tip("New Browser User"))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                this.open_browse_user_form(window, cx);
-            }))
-            .child(icon("plus", 10.));
-        Some(
-            div()
-                .flex_shrink_0()
-                .ml(px(2.))
-                .flex()
-                .items_center()
-                .child(add)
-                .into_any_element(),
-        )
-    }
-
     // ---- The New Browser User form ----
 
     /// Opens the New Browser User form over Browser's button: a name, a
@@ -138,6 +84,7 @@ impl Shell {
             },
             |page| page.center(),
         );
+        let center = center * window.content_zoom();
         self.open_browse_user_form(window, cx);
         if let Some(form) = &mut self.browse_live.user_form {
             form.center = Some(center);
@@ -174,7 +121,7 @@ impl Shell {
         self.close_menu(cx);
         let input = cx.new(|cx| {
             let mut input = input::Input::field("Name", "Name", content(0.35), cx);
-            input.set_font_size(13.);
+            input.set_font_size(14.);
             input
         });
         let email = cx.new(|cx| {
@@ -184,7 +131,7 @@ impl Shell {
                 "Email to sign in with (optional)"
             };
             let mut input = input::Input::field("Email", placeholder, content(0.35), cx);
-            input.set_font_size(13.);
+            input.set_font_size(14.);
             input
         });
         let used: Vec<BrowseTint> = (self.workspace.browse.users().into_iter())
@@ -359,7 +306,11 @@ impl Shell {
     /// The form, over Browser's button. In Browser mode it draws in the
     /// child window (§Overlays); elsewhere in the main one, where the
     /// popover covers any page under it.
-    pub(super) fn browse_user_form_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn browse_user_form_layer(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let form = self.browse_live.user_form.as_ref()?;
         // The email form names its user; a user gone meanwhile, none.
         let editing = form.edit.map(|profile| {
@@ -619,7 +570,7 @@ impl Shell {
             popover(
                 "browse-user-form-popover",
                 match form.center {
-                    Some(center) => Anchor::CenterOn(center),
+                    Some(center) => Anchor::CenterOn(center / window.content_zoom()),
                     None => Anchor::Slot(form.anchor.clone()),
                 },
             )
