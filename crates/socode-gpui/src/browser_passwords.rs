@@ -15,6 +15,10 @@
 //!   the user name only, never a password, only on a click, and only in
 //!   a sign-in form (a password field in its form, `autocomplete=
 //!   "username"`, or a sign-in page), never a newsletter's email box.
+//! - Either offer shows under the focused field itself, in the page
+//!   (`watch::offer`): a row per saved login, or "Fill as <email>",
+//!   painted where the page cannot read them; only a real click picks a
+//!   row. The toolbar's button stands in where the page cannot show it.
 //! - Agents fill saved logins through `browser_fill_login` and never see
 //!   them: [`BrowserPage::agent_secrets`] is what their answers mask.
 //!
@@ -67,6 +71,15 @@ struct Focused {
     url: String,
 }
 
+/// What a row of the offer under the focused field fills.
+#[derive(Clone, Debug, PartialEq)]
+enum FillChoice {
+    /// A saved login of the site.
+    Saved(i64),
+    /// The browser user's email, in the user name field.
+    Email,
+}
+
 #[derive(Default)]
 pub(super) struct PagePasswords {
     tracker: Tracker,
@@ -79,6 +92,10 @@ pub(super) struct PagePasswords {
     /// A fill on its way, or why the last one failed.
     filling: bool,
     fill_error: Option<String>,
+    /// The rows of the offer shown under the focused field, and whether
+    /// the page showed it (then the toolbar does not).
+    choices: Vec<FillChoice>,
+    offered_in_page: bool,
 }
 
 impl Host<socode_cef::BrowserView> {
@@ -153,7 +170,18 @@ impl BrowserPage {
                         url,
                     });
                     self.passwords.fill_error = None;
+                    self.offer_in_page(cx);
                     cx.notify();
+                }
+                None
+            }
+            Signal::Pick { field, index } => {
+                let ours = (self.passwords.focus.as_ref())
+                    .is_some_and(|focus| focus.context == context && focus.field == field);
+                match self.passwords.choices.get(index).cloned() {
+                    Some(FillChoice::Saved(id)) if ours => self.fill_saved(id, cx),
+                    Some(FillChoice::Email) if ours => self.fill_email(cx),
+                    _ => {}
                 }
                 None
             }
@@ -416,6 +444,56 @@ impl BrowserPage {
     }
 
     // ---- Filling ----
+
+    /// What the focused field may be filled with: the site's saved logins
+    /// (by user name), else the browser user's email; with each its row's
+    /// label.
+    fn fill_choices(&self, cx: &mut App) -> Vec<(String, FillChoice)> {
+        let logins = self.site_logins(cx);
+        if logins.len() == 1 {
+            let login = &logins[0];
+            return vec![(
+                format!("Fill as {}", login.username),
+                FillChoice::Saved(login.id),
+            )];
+        }
+        if !logins.is_empty() {
+            return (logins.into_iter())
+                .map(|login| (login.username, FillChoice::Saved(login.id)))
+                .collect();
+        }
+        (self.email_to_fill(cx).into_iter())
+            .map(|email| (format!("Fill as {email}"), FillChoice::Email))
+            .collect()
+    }
+
+    /// Shows the offer to fill under the focused field, in the page; the
+    /// toolbar's button stays while the page has not shown it.
+    fn offer_in_page(&mut self, cx: &mut Context<Self>) {
+        self.passwords.offered_in_page = false;
+        let choices = self.fill_choices(cx);
+        let (Some(focus), Some(cdp)) = (self.passwords.focus.clone(), self.cdp()) else {
+            return;
+        };
+        let labels: Vec<String> = choices.iter().map(|(label, _)| label.clone()).collect();
+        self.passwords.choices = choices.into_iter().map(|(_, choice)| choice).collect();
+        if labels.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            use socode_core::browser::passwords::watch::offer;
+            let shown = offer(&cdp, focus.context, &focus.field, &labels).await;
+            let _ = this.update(cx, |page, cx| {
+                let still = (page.passwords.focus.as_ref())
+                    .is_some_and(|now| now.context == focus.context && now.field == focus.field);
+                if still && shown == Ok(true) {
+                    page.passwords.offered_in_page = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
 
     /// The saved logins of the page's site (no passwords), if the vault is
     /// open and the password manager on.
@@ -733,6 +811,10 @@ impl BrowserPage {
     /// while a browser user's user name field has it.
     pub(super) fn password_fill_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.passwords.focus.as_ref()?;
+        // Shown under the field itself, in the page.
+        if self.passwords.offered_in_page {
+            return None;
+        }
         let logins = self.site_logins(cx);
         let Some(first) = logins.first() else {
             return self.email_fill_button(cx);
