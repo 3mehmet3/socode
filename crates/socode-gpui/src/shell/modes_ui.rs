@@ -10,6 +10,8 @@ use crate::modes::{AppMode, presence};
 use crate::modes::{BrowseSection, PinnedRow};
 use gpui::{AnimationExt, Hsla, ScrollWheelEvent, img, linear_color_stop, linear_gradient};
 
+/// What the sidebar's address field reads while no page is open.
+const BROWSE_ADDRESS_PLACEHOLDER: &str = "Search or enter address";
 /// The mode bar's height, its inset and its buttons' height.
 const BAR_HEIGHT: f32 = 26.;
 const BAR_INSET: f32 = 2.;
@@ -583,8 +585,10 @@ impl Shell {
         }
     }
 
-    /// The address field: the page on screen's site, which a click (or ⌘L)
-    /// edits in the page's own field; a new tab's when nothing is open.
+    /// The address field, which reads as a search box (a glass, and
+    /// [`BROWSE_ADDRESS_PLACEHOLDER`] when no page is open): the page on
+    /// screen's site, which a click (or ⌘L) edits in the Command Bar; a
+    /// new tab's when nothing is open.
     fn browse_address_field(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.workspace.browse.active;
         let url = (active)
@@ -630,7 +634,7 @@ impl Shell {
             .aria_label(if has_url {
                 SharedString::from(format!("Address: {host}"))
             } else {
-                "Search or enter address".into()
+                BROWSE_ADDRESS_PLACEHOLDER.into()
             })
             .group("browse-address")
             .relative()
@@ -645,8 +649,20 @@ impl Shell {
             .hover(|s| s.bg(if light { white(0.7) } else { white(0.1) }))
             .flex()
             .items_center()
-            .gap_2()
+            .gap(px(7.))
             .text_size(px(13.))
+            // A search box: the glass leads, brighter under the pointer.
+            .child(
+                div()
+                    .id("browse-address-search-icon")
+                    .debug_selector(|| "browse-address-search-icon".into())
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .text_color(content(if has_url { 0.32 } else { 0.45 }))
+                    .group_hover("browse-address", |s| s.text_color(content(0.7)))
+                    .child(icon("search", 13.)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -656,7 +672,7 @@ impl Shell {
                     .child(if has_url {
                         SharedString::from(host)
                     } else {
-                        "Search or enter address".into()
+                        BROWSE_ADDRESS_PLACEHOLDER.into()
                     }),
             )
             // Where the Site Control Center opens before its button is drawn.
