@@ -354,8 +354,8 @@ impl Shell {
 
     /// Create: the user is made with the name and colour given, and comes
     /// on screen in Browser mode; with an email, on its mail's sign-in
-    /// page with the address filled in. Without a name the form stays and
-    /// says so.
+    /// page with the address filled in, else on a new tab (the one ⌘T
+    /// opens). Without a name the form stays and says so.
     pub(super) fn create_browse_user(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &self.browse_live.user_form else {
             return;
@@ -373,6 +373,8 @@ impl Shell {
                 self.show_browse_user(user, window, cx);
                 if !email.is_empty() && self.browse_set_user_email(user, &email, cx).is_ok() {
                     self.browse_open_sign_in(user, window, cx);
+                } else {
+                    self.browse_open_user_tab(user, String::new(), window, cx);
                 }
                 self.invalidate_chrome(cx);
                 cx.notify();
@@ -960,6 +962,70 @@ mod tests {
         assert_eq!(mail_name("me@gmail.com"), "Gmail");
         assert_eq!(mail_name("me@company.test"), "Gmail");
         assert_eq!(mail_name("me@Outlook.com"), "Outlook");
+    }
+
+    #[gpui::test]
+    fn a_new_user_starts_on_a_new_tab_or_its_sign_in(cx: &mut TestAppContext) {
+        let window = browse_window(cx);
+        window
+            .update(cx, |shell, window, cx| {
+                // The tabs of user `index`, by their addresses.
+                let tabs = |shell: &Shell, index: usize| -> Vec<String> {
+                    (shell.workspace.browse.model.all_tabs())
+                        .filter(|tab| {
+                            (shell.workspace.browse.pane_of(tab.id))
+                                .and_then(|pane| shell.workspace.browse.user_of(pane))
+                                == Some(index)
+                        })
+                        .map(|tab| tab.url.clone())
+                        .collect()
+                };
+                fn create(
+                    shell: &mut Shell,
+                    name: &str,
+                    email: &str,
+                    window: &mut Window,
+                    cx: &mut Context<Shell>,
+                ) -> usize {
+                    shell.open_browse_user_form(window, cx);
+                    let form = shell.browse_live.user_form.as_ref().unwrap();
+                    let (input, field) = (form.input.clone(), form.email.clone());
+                    input.update(cx, |input, cx| input.set_text(name.into(), cx));
+                    field.update(cx, |input, cx| input.set_text(email.into(), cx));
+                    shell.create_browse_user(window, cx);
+                    assert!(!shell.browse_user_form_open());
+                    shell.workspace.browse.user_count() - 1
+                }
+
+                // Without an email: one new tab, the one on screen.
+                let work = create(shell, "Work", "", window, cx);
+                assert_eq!(shell.workspace.browse.active_user(), work);
+                assert_eq!(tabs(shell, work), [String::new()]);
+                let active = shell.workspace.browse.active.unwrap();
+                assert_eq!(shell.workspace.browse.user_of(active), Some(work));
+                assert_eq!(
+                    shell
+                        .workspace
+                        .browse
+                        .model
+                        .active_tab()
+                        .map(|t| t.url.as_str()),
+                    Some("")
+                );
+
+                // With one: its mail's sign-in, and nothing else.
+                let mail = create(shell, "Mail", " me@hotmail.com ", window, cx);
+                assert_eq!(shell.workspace.browse.active_user(), mail);
+                assert_eq!(
+                    tabs(shell, mail),
+                    [crate::modes::sign_in_url("me@hotmail.com")]
+                );
+                let active = shell.workspace.browse.active.unwrap();
+                assert_eq!(shell.workspace.browse.user_of(active), Some(mail));
+                // The first user's tabs stayed its own.
+                assert_eq!(tabs(shell, work), [String::new()]);
+            })
+            .unwrap();
     }
 
     #[gpui::test]

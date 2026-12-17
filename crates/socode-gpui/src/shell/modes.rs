@@ -913,13 +913,28 @@ impl Shell {
         let Some(email) = (self.workspace.browse.user(index)).and_then(|user| user.email) else {
             return;
         };
-        let url = crate::modes::sign_in_url(&email);
+        self.browse_open_user_tab(index, crate::modes::sign_in_url(&email), window, cx);
+    }
+
+    /// Opens `url` as a new tab of the user at `index` (empty: the new tab
+    /// page, as ⌘T's Command Bar does on an empty Enter), on screen in
+    /// Browser mode. Returns its pane.
+    pub(crate) fn browse_open_user_tab(
+        &mut self,
+        index: usize,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<i64> {
+        if index >= self.workspace.browse.user_count() {
+            return None;
+        }
         let tab = self.browse_edit(cx, |model, now| {
             crate::modes::in_user(model, Some(index), |model| model.new_tab(url, now))
         });
-        if let Some(pane) = self.workspace.browse.pane_of(tab) {
-            self.browse_select(pane, window, cx);
-        }
+        let pane = self.workspace.browse.pane_of(tab)?;
+        self.browse_select(pane, window, cx);
+        Some(pane)
     }
 
     /// The user at `index` moves to `to` in the order.
