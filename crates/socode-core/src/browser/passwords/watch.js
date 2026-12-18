@@ -16,7 +16,8 @@
 //
 // and fills saved logins on request: `__socodePasswords.fill(user, pw,
 // field)`. `__socodePasswords.offer(field, labels)` shows SOCode's offer
-// to fill under the focused field: a row per label, painted on a canvas in
+// to fill under the focused field: a row per label (a saved login's user
+// name over a masked password, or a line of text), painted on a canvas in
 // a closed shadow root, so the page can read neither the labels (the
 // user's email, the site's saved user names) nor the rows; an empty list
 // takes it away. Fields are named by random tokens kept here, never
@@ -232,7 +233,10 @@
   }, true);
 
   // ---- The offer under the focused field ----
-  var ROW = 32;
+  // Drawn as Chrome draws its own: a card under the field with an arrow
+  // at it; a saved login's row shows its user name over a masked password
+  // (and where it is kept, when not SOCode's), a text row one line.
+  var LOGIN_ROW = 52, TEXT_ROW = 40, PAD = 6, ARROW = 8, ARROW_X = 40;
   var offered = null;
   function hideOffer() {
     if (!offered) return;
@@ -247,9 +251,26 @@
     hideOffer();
     var el = byToken(field);
     if (!el || !labels || !labels.length || !el.matches(":focus")) return false;
+    // A label is a string (one line), or {text} (one line), or
+    // {user, from} (a saved login).
+    var rows = labels.map(function (label) {
+      if (label && typeof label === "object" && label.text == null) {
+        return { login: true, user: String(label.user || ""), from: label.from ? String(label.from) : "" };
+      }
+      return { login: false, text: String(label && label.text != null ? label.text : label) };
+    });
+    var tops = [], cardHeight = PAD;
+    rows.forEach(function (row) {
+      tops.push(cardHeight);
+      cardHeight += row.login ? LOGIN_ROW : TEXT_ROW;
+    });
+    cardHeight += PAD;
+    var dark = !!(window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches);
+    var ink = dark ? "#e3e3e3" : "#1f1f1f";
+    var soft = dark ? "#c4c7c5" : "#474747";
     var ratio = window.devicePixelRatio || 1;
-    var width = Math.min(Math.max(el.getBoundingClientRect().width, 240), 360);
-    var height = labels.length * ROW + 8;
+    var width = Math.min(Math.max(el.getBoundingClientRect().width * 0.75, 260), 360);
+    var height = cardHeight + ARROW;
     var host = document.createElement("div");
     host.style.cssText = "all: initial !important; position: fixed !important; " +
       "z-index: 2147483647 !important; width: " + width + "px !important; height: " +
@@ -258,48 +279,116 @@
     var canvas = document.createElement("canvas");
     canvas.width = Math.round(width * ratio);
     canvas.height = Math.round(height * ratio);
+    // The shadow follows the card and its arrow, not the canvas's box.
     canvas.style.cssText = "width: " + width + "px; height: " + height + "px; display: block; " +
-      "cursor: pointer; border-radius: 10px; box-shadow: 0 6px 24px rgba(0,0,0,.28), " +
-      "0 0 0 1px rgba(255,255,255,.08);";
+      "cursor: pointer; filter: drop-shadow(0 1px 2px rgba(0,0,0," + (dark ? ".5" : ".22") +
+      ")) drop-shadow(0 4px 12px rgba(0,0,0," + (dark ? ".45" : ".16") + "));";
     root.appendChild(canvas);
     var hover = -1;
+    // Below the field the arrow points up from the card's top; above it,
+    // down from its bottom.
+    var below = true;
+    function cardTop() { return below ? ARROW : 0; }
+    function card(g) {
+      var y = cardTop(), r = 8, w = width, h = cardHeight, x0 = ARROW_X;
+      g.beginPath();
+      g.moveTo(r, y);
+      if (below) { g.lineTo(x0 - ARROW, y); g.lineTo(x0, y - ARROW); g.lineTo(x0 + ARROW, y); }
+      g.lineTo(w - r, y);
+      g.arcTo(w, y, w, y + r, r);
+      g.lineTo(w, y + h - r);
+      g.arcTo(w, y + h, w - r, y + h, r);
+      if (!below) { g.lineTo(x0 + ARROW, y + h); g.lineTo(x0, y + h + ARROW); g.lineTo(x0 - ARROW, y + h); }
+      g.lineTo(r, y + h);
+      g.arcTo(0, y + h, 0, y + h - r, r);
+      g.lineTo(0, y + r);
+      g.arcTo(0, y, r, y, r);
+      g.closePath();
+    }
+    // A globe, as Chrome shows for a site without its icon.
+    function globe(g, cx, cy) {
+      g.strokeStyle = soft;
+      g.lineWidth = 1.4;
+      g.beginPath();
+      g.arc(cx, cy, 8, 0, Math.PI * 2);
+      g.stroke();
+      g.beginPath();
+      g.ellipse(cx, cy, 3.4, 8, 0, 0, Math.PI * 2);
+      g.moveTo(cx - 8, cy);
+      g.lineTo(cx + 8, cy);
+      g.stroke();
+    }
+    // A person, for the browser user's email.
+    function person(g, cx, cy) {
+      g.strokeStyle = soft;
+      g.lineWidth = 1.4;
+      g.beginPath();
+      g.arc(cx, cy - 3, 3.5, 0, Math.PI * 2);
+      g.stroke();
+      g.beginPath();
+      g.arc(cx, cy + 9, 7, Math.PI * 1.15, Math.PI * 1.85);
+      g.stroke();
+    }
+    function fit(g, text, room) {
+      while (text.length > 1 && g.measureText(text).width > room) text = text.slice(0, -2) + "\u2026";
+      return text;
+    }
+    var FONT = "-apple-system, BlinkMacSystemFont, system-ui, sans-serif";
     function draw() {
       var g = canvas.getContext("2d");
       g.setTransform(ratio, 0, 0, ratio, 0, 0);
       g.clearRect(0, 0, width, height);
-      g.fillStyle = "#1d2027";
-      g.beginPath();
-      if (g.roundRect) g.roundRect(0, 0, width, height, 10); else g.rect(0, 0, width, height);
+      g.fillStyle = dark ? "#292a2d" : "#ffffff";
+      card(g);
       g.fill();
-      g.font = "13px -apple-system, BlinkMacSystemFont, system-ui, sans-serif";
+      g.save();
+      card(g);
+      g.clip();
       g.textBaseline = "middle";
-      for (var i = 0; i < labels.length; i++) {
-        var y = 4 + i * ROW;
+      var room = width - 64;
+      for (var i = 0; i < rows.length; i++) {
+        var row = rows[i];
+        var y = cardTop() + tops[i];
+        var h = row.login ? LOGIN_ROW : TEXT_ROW;
         if (i === hover) {
-          g.fillStyle = "rgba(255,255,255,.1)";
-          g.beginPath();
-          if (g.roundRect) g.roundRect(4, y, width - 8, ROW, 7); else g.rect(4, y, width - 8, ROW);
-          g.fill();
+          g.fillStyle = dark ? "rgba(255,255,255,.08)" : "rgba(31,31,31,.06)";
+          g.fillRect(0, y, width, h);
         }
-        // A key: a ring and its stem.
-        g.strokeStyle = "rgba(255,255,255,.7)";
-        g.lineWidth = 1.5;
-        g.beginPath();
-        g.arc(19, y + ROW / 2 - 2, 4, 0, Math.PI * 2);
-        g.moveTo(19, y + ROW / 2 + 2);
-        g.lineTo(19, y + ROW / 2 + 8);
-        g.stroke();
-        g.fillStyle = "rgba(255,255,255,.92)";
-        var text = String(labels[i]);
-        var room = width - 44;
-        while (text.length > 1 && g.measureText(text).width > room) text = text.slice(0, -2) + "\u2026";
-        g.fillText(text, 34, y + ROW / 2);
+        if (row.login) {
+          globe(g, 24, y + h / 2);
+          g.fillStyle = row.user ? ink : soft;
+          g.font = (row.user ? "600 " : "400 ") + "14px " + FONT;
+          g.fillText(fit(g, row.user || "No username", room), 48, y + 17);
+          g.fillStyle = soft;
+          // Chrome's dots: larger than the text, spaced apart.
+          g.font = "700 15px " + FONT;
+          var dotsWidth = 0;
+          for (var d = 0; d < 12; d++) {
+            g.fillText("\u2022", 48 + d * 7, y + 36);
+            dotsWidth = d * 7 + g.measureText("\u2022").width;
+          }
+          if (row.from) {
+            var at = 48 + dotsWidth + 10;
+            g.font = "400 12px " + FONT;
+            g.fillText(fit(g, row.from, width - at - 12), at, y + 36);
+          }
+        } else {
+          person(g, 24, y + h / 2);
+          g.fillStyle = ink;
+          g.font = "400 14px " + FONT;
+          g.fillText(fit(g, row.text, room), 48, y + h / 2);
+        }
       }
+      g.restore();
     }
     function rowAt(event) {
       var r = canvas.getBoundingClientRect();
-      var i = Math.floor((event.clientY - r.top - 4) / ROW);
-      return i >= 0 && i < labels.length ? i : -1;
+      var y = event.clientY - r.top - cardTop();
+      for (var i = 0; i < rows.length; i++) {
+        var h = rows[i].login ? LOGIN_ROW : TEXT_ROW;
+        if (y >= tops[i] && y < tops[i] + h) return i;
+      }
+      return -1;
     }
     // A press keeps the field's focus; only a real click picks.
     canvas.addEventListener("mousedown", function (event) {
@@ -323,11 +412,13 @@
     function place() {
       if (!el.isConnected) return hideOffer();
       var r = el.getBoundingClientRect();
-      var top = r.bottom + 4;
-      if (top + height > innerHeight && r.top - height - 4 >= 0) top = r.top - height - 4;
-      var left = Math.max(4, Math.min(r.left, innerWidth - width - 4));
+      var top = r.bottom + 2;
+      var fits = top + height <= innerHeight || r.top - height - 2 < 0;
+      if (!fits) top = r.top - height - 2;
+      var left = Math.max(4, Math.min(r.left + 12, innerWidth - width - 4));
       host.style.setProperty("left", left + "px", "important");
       host.style.setProperty("top", top + "px", "important");
+      if (fits !== below) { below = fits; draw(); }
     }
     // Typing a value of one's own: the offer steps aside.
     function typed(event) { if (event.isTrusted) hideOffer(); }

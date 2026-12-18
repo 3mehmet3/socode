@@ -16,7 +16,8 @@
 //!   a sign-in form (a password field in its form, `autocomplete=
 //!   "username"`, or a sign-in page), never a newsletter's email box.
 //! - Either offer shows under the focused field itself, in the page
-//!   (`watch::offer`): a row per saved login, or "Fill as <email>",
+//!   (`watch::offer`), drawn as Chrome draws its own: a row per saved
+//!   login (user name over a masked password), or "Fill as <email>",
 //!   painted where the page cannot read them; only a real click picks a
 //!   row. The toolbar's button stands in where the page cannot show it.
 //! - Agents fill saved logins through `browser_fill_login` and never see
@@ -28,10 +29,12 @@ use socode_core::browser::passwords::{
     Offer,
     capture::{Tracker, Verdict},
     origin_of,
-    watch::{FieldKind, FillTarget, Report, Signal},
+    watch::{FieldKind, FillTarget, OfferRow, Report, Signal},
 };
 
+use crate::browser::chrome_passwords;
 use crate::browser::passwords::{self as vaults, VaultState};
+use socode_core::browser::import::SealedLogin;
 
 /// A dismissed offer stays reachable under the key this long (Chrome's).
 const OFFER_KEPT: Duration = Duration::from_secs(5 * 60);
@@ -75,9 +78,36 @@ struct Focused {
 #[derive(Clone, Debug, PartialEq)]
 enum FillChoice {
     /// A saved login of the site.
-    Saved(i64),
+    Login(LoginSource),
     /// The browser user's email, in the user name field.
     Email,
+}
+
+/// Where a login offered for filling is kept.
+#[derive(Clone, Debug, PartialEq)]
+enum LoginSource {
+    /// SOCode's vault.
+    Saved(i64),
+    /// Google Chrome's (`browser/chrome_passwords.rs`), still encrypted.
+    Chrome(SealedLogin),
+}
+
+/// A login the page's site may be filled with.
+#[derive(Clone, Debug, PartialEq)]
+struct SiteLogin {
+    username: String,
+    source: LoginSource,
+}
+
+impl SiteLogin {
+    /// `text` (its user name, or a label made of it), marked when the
+    /// login is Chrome's.
+    fn tagged(&self, text: String) -> String {
+        match self.source {
+            LoginSource::Saved(_) => text,
+            LoginSource::Chrome(_) => format!("{text} (Chrome)"),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -171,6 +201,7 @@ impl BrowserPage {
                     });
                     self.passwords.fill_error = None;
                     self.offer_in_page(cx);
+                    self.offer_again_if_chrome_changed(cx);
                     cx.notify();
                 }
                 None
@@ -179,7 +210,7 @@ impl BrowserPage {
                 let ours = (self.passwords.focus.as_ref())
                     .is_some_and(|focus| focus.context == context && focus.field == field);
                 match self.passwords.choices.get(index).cloned() {
-                    Some(FillChoice::Saved(id)) if ours => self.fill_saved(id, cx),
+                    Some(FillChoice::Login(source)) if ours => self.fill_login(source, cx),
                     Some(FillChoice::Email) if ours => self.fill_email(cx),
                     _ => {}
                 }
@@ -448,22 +479,26 @@ impl BrowserPage {
     /// What the focused field may be filled with: the site's saved logins
     /// (by user name), else the browser user's email; with each its row's
     /// label.
-    fn fill_choices(&self, cx: &mut App) -> Vec<(String, FillChoice)> {
+    fn fill_choices(&self, cx: &mut App) -> Vec<(OfferRow, FillChoice)> {
         let logins = self.site_logins(cx);
-        if logins.len() == 1 {
-            let login = &logins[0];
-            return vec![(
-                format!("Fill as {}", login.username),
-                FillChoice::Saved(login.id),
-            )];
-        }
         if !logins.is_empty() {
             return (logins.into_iter())
-                .map(|login| (login.username, FillChoice::Saved(login.id)))
+                .map(|login| {
+                    let from =
+                        matches!(login.source, LoginSource::Chrome(_)).then(|| "Chrome".to_owned());
+                    let row = OfferRow::Login {
+                        user: login.username,
+                        from,
+                    };
+                    (row, FillChoice::Login(login.source))
+                })
                 .collect();
         }
         (self.email_to_fill(cx).into_iter())
-            .map(|email| (format!("Fill as {email}"), FillChoice::Email))
+            .map(|email| {
+                let text = format!("Fill as {email}");
+                (OfferRow::Text { text }, FillChoice::Email)
+            })
             .collect()
     }
 
@@ -475,7 +510,7 @@ impl BrowserPage {
         let (Some(focus), Some(cdp)) = (self.passwords.focus.clone(), self.cdp()) else {
             return;
         };
-        let labels: Vec<String> = choices.iter().map(|(label, _)| label.clone()).collect();
+        let labels: Vec<OfferRow> = choices.iter().map(|(label, _)| label.clone()).collect();
         self.passwords.choices = choices.into_iter().map(|(_, choice)| choice).collect();
         if labels.is_empty() {
             return;
@@ -495,27 +530,94 @@ impl BrowserPage {
         .detach();
     }
 
-    /// The saved logins of the page's site (no passwords), if the vault is
-    /// open and the password manager on.
-    fn site_logins(&self, cx: &mut App) -> Vec<socode_core::browser::passwords::Login> {
+    /// The logins of the page's site (no passwords), if the password
+    /// manager is on: the vault's (when open), then Chrome's (when "Fill
+    /// passwords saved in Chrome" is on) under user names the vault has
+    /// not.
+    fn site_logins(&self, cx: &mut App) -> Vec<SiteLogin> {
         let (Some(store), Some(origin)) = (self.password_store(), origin_of(&self.url)) else {
             return Vec::new();
         };
         if !vaults::password_manager_enabled(cx) {
             return Vec::new();
         }
-        vaults::with_vault(&store, cx, |vault| vault.logins(Some(&origin)))
-            .and_then(Result::ok)
-            .unwrap_or_default()
+        let mut logins: Vec<SiteLogin> =
+            (vaults::with_vault(&store, cx, |vault| vault.logins(Some(&origin))))
+                .and_then(Result::ok)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|login| SiteLogin {
+                    username: login.username,
+                    source: LoginSource::Saved(login.id),
+                })
+                .collect();
+        for login in chrome_passwords::logins_for(&origin, cx) {
+            if !logins.iter().any(|l| l.username == login.username) {
+                logins.push(SiteLogin {
+                    username: login.username.clone(),
+                    source: LoginSource::Chrome(login),
+                });
+            }
+        }
+        logins
     }
 
-    /// Fills saved login `id` into the field that had the focus, or the
-    /// page's first sign-in form.
-    fn fill_saved(&mut self, id: i64, cx: &mut Context<Self>) {
+    /// Chrome's logins are read again when the focus asks for them: if
+    /// they changed, the offer under the field shows them.
+    fn offer_again_if_chrome_changed(&mut self, cx: &mut Context<Self>) {
+        if !chrome_passwords::enabled(cx) {
+            return;
+        }
+        let Some(focus) = self.passwords.focus.clone() else {
+            return;
+        };
+        let refreshed = chrome_passwords::refresh(cx);
+        cx.spawn(async move |this, cx| {
+            if !refreshed.await {
+                return;
+            }
+            let _ = this.update(cx, |page, cx| {
+                let still = (page.passwords.focus.as_ref())
+                    .is_some_and(|now| now.context == focus.context && now.field == focus.field);
+                if still {
+                    page.offer_in_page(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Fills a login into the field that had the focus, or the page's
+    /// first sign-in form, once the user confirmed it with Touch ID (when
+    /// the setting asks for it).
+    fn fill_login(&mut self, source: LoginSource, cx: &mut Context<Self>) {
+        if self.passwords.filling {
+            return;
+        }
+        let site = socode_core::browser::sites::host_of(&self.url);
+        let check = vaults::authorize_fill(&site, cx);
+        self.passwords.filling = true;
+        self.passwords.key_open = false;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ok = check.await;
+            let _ = this.update(cx, |page, cx| {
+                page.passwords.filling = false;
+                match source {
+                    _ if !ok => cx.notify(),
+                    LoginSource::Saved(id) => page.fill_saved_now(id, cx),
+                    LoginSource::Chrome(login) => page.fill_chrome_now(login, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn fill_saved_now(&mut self, id: i64, cx: &mut Context<Self>) {
         let Some(store) = self.password_store() else {
             return;
         };
-        let Some(cdp) = self.cdp() else { return };
         let credential = vaults::with_vault(&store, cx, |vault| {
             let login = vault.get(id)?.ok_or("the login is gone")?;
             Ok((login.username, vault.password(id)?))
@@ -523,6 +625,44 @@ impl BrowserPage {
         let Some(Ok((username, password))) = credential else {
             return;
         };
+        self.fill_credential(username, password, Some((store, id)), cx);
+    }
+
+    /// Decrypts Chrome's `login` (Chrome's key from the Keychain, the first
+    /// time), then fills it. Its password joins those no agent may read.
+    fn fill_chrome_now(&mut self, login: SealedLogin, cx: &mut Context<Self>) {
+        let opening = chrome_passwords::open(&login, cx);
+        self.passwords.filling = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let password = opening.await;
+            let _ = this.update(cx, |page, cx| {
+                page.passwords.filling = false;
+                match password {
+                    Ok(password) => {
+                        page.remember_seen(&password);
+                        page.fill_credential(login.username, password, None, cx);
+                    }
+                    Err(why) => {
+                        page.passwords.fill_error = Some(why);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Fills `username` and `password`; `used` is the vault login to mark
+    /// used once it filled.
+    fn fill_credential(
+        &mut self,
+        username: String,
+        password: String,
+        used: Option<(String, i64)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cdp) = self.cdp() else { return };
         let target = match &self.passwords.focus {
             Some(focus) => FillTarget::Field {
                 context: focus.context,
@@ -545,8 +685,11 @@ impl BrowserPage {
                 match result {
                     Ok(_) => {
                         page.passwords.fill_error = None;
-                        let now = socode_core::time::now_ms() as i64;
-                        let _ = vaults::with_vault(&store, cx, |vault| vault.note_used(id, now));
+                        if let Some((store, id)) = &used {
+                            let now = socode_core::time::now_ms() as i64;
+                            let _ =
+                                vaults::with_vault(store, cx, |vault| vault.note_used(*id, now));
+                        }
                     }
                     Err(why) => page.passwords.fill_error = Some(why),
                 }
@@ -647,6 +790,18 @@ impl BrowserPage {
                 vaults::unlock(cx).detach();
                 return Err("the saved passwords are being unlocked (the user may need to allow it); try again in a moment".into());
             }
+        }
+        // As the user's own "Fill as": Touch ID first, when asked for. The
+        // tool answers at once, so it asks and the agent tries again.
+        if vaults::fill_asks_owner(cx)
+            && !vaults::recently_authenticated(cx)
+            && (vaults::with_vault(&store, cx, |vault| vault.logins(Some(&origin))))
+                .and_then(Result::ok)
+                .is_some_and(|logins| !logins.is_empty())
+        {
+            let site = socode_core::browser::sites::host_of(&self.url);
+            vaults::authorize_fill(&site, cx).detach();
+            return Err("filling a saved password needs the user's Touch ID; they were just asked to confirm it, so try again once they have (in a few seconds)".into());
         }
         vaults::with_vault(&store, cx, |vault| vault.credentials(&origin))
             .unwrap_or_else(|| Ok(Vec::new()))
@@ -822,11 +977,11 @@ impl BrowserPage {
         let label = if self.passwords.filling {
             "Filling…".to_owned()
         } else if logins.len() == 1 {
-            format!("Fill as {}", short(&first.username))
+            first.tagged(format!("Fill as {}", short(&first.username)))
         } else {
             "Fill a saved login".to_owned()
         };
-        let (id, single) = (first.id, logins.len() == 1);
+        let (source, single) = (first.source.clone(), logins.len() == 1);
         Some(
             div()
                 .id("browser-password-fill")
@@ -848,7 +1003,7 @@ impl BrowserPage {
                 .child(div().truncate().child(label))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if single {
-                        this.fill_saved(id, cx);
+                        this.fill_login(source.clone(), cx);
                     } else {
                         this.passwords.key_open = true;
                         cx.notify();
@@ -952,7 +1107,7 @@ impl BrowserPage {
             );
         }
         for (ix, login) in logins.iter().enumerate() {
-            let id = login.id;
+            let source = login.source.clone();
             rows.push(
                 div()
                     .id(("browser-passwords-login", ix))
@@ -971,11 +1126,11 @@ impl BrowserPage {
                             .min_w_0()
                             .truncate()
                             .text_size(px(12.5))
-                            .child(if login.username.is_empty() {
+                            .child(login.tagged(if login.username.is_empty() {
                                 "(no user name)".to_owned()
                             } else {
                                 login.username.clone()
-                            }),
+                            })),
                     )
                     .child(
                         div()
@@ -983,7 +1138,9 @@ impl BrowserPage {
                             .text_color(content(0.5))
                             .child("Fill"),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| this.fill_saved(id, cx)))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.fill_login(source.clone(), cx)),
+                    )
                     .into_any_element(),
             );
         }
@@ -1159,6 +1316,12 @@ mod tests {
             assert!(page.agent_secrets(cx).contains(&"pw-1234".to_owned()));
             page.save_offered(cx);
             assert_eq!(page.password_offer_for_test(), None);
+            // Filling asks for Touch ID first: the agent tries again.
+            let asked = page.agent_logins(cx).unwrap_err();
+            assert!(asked.contains("Touch ID"), "{asked}");
+        });
+        cx.run_until_parked();
+        page.update(cx, |page, cx| {
             let logins = page.agent_logins(cx).unwrap();
             assert_eq!(logins.len(), 1);
             assert_eq!(logins[0].username, "alice");
@@ -1261,6 +1424,101 @@ mod tests {
             assert!(matches!(saved, Some(Ok(_))));
             page.password_report_for_test(focus(FieldKind::Username), cx);
             assert_eq!(page.email_to_fill(cx), None);
+        });
+    }
+
+    #[gpui::test]
+    fn chromes_logins_are_offered_beside_the_vaults_and_fill_after_touch_id(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::browser::chrome_passwords::tests::{FakeChrome, turn_on};
+        let chrome = FakeChrome::with(&[
+            ("https://c.test", "alice", "chrome-alice"),
+            ("https://c.test", "bob", "chrome-bob"),
+            ("https://elsewhere.test", "carol", "chrome-carol"),
+        ]);
+        cx.update(|cx| {
+            vaults::open_for_test(cx);
+            chrome_passwords::use_source_for_test(chrome.clone(), cx);
+            turn_on(cx);
+            chrome_passwords::warm(cx);
+        });
+        cx.run_until_parked();
+        let page = page("https://c.test/login", cx);
+        let focus = report(
+            1,
+            Signal::Focus {
+                kind: FieldKind::Username,
+                field: "f1".into(),
+                rect: Default::default(),
+                top: true,
+                form_password: true,
+                autocomplete: String::new(),
+                url: "https://c.test/login".into(),
+            },
+        );
+        page.update(cx, |page, cx| {
+            // The vault's alice comes first and stands for Chrome's.
+            let saved = vaults::with_vault("default", cx, |vault| {
+                vault.save("https://c.test/login", "alice", "vault-alice", 1)
+            });
+            assert!(matches!(saved, Some(Ok(_))));
+            page.password_report_for_test(focus.clone(), cx);
+            let labels: Vec<OfferRow> = (page.fill_choices(cx).into_iter())
+                .map(|(label, _)| label)
+                .collect();
+            assert_eq!(
+                labels,
+                [
+                    OfferRow::Login {
+                        user: "alice".into(),
+                        from: None
+                    },
+                    OfferRow::Login {
+                        user: "bob".into(),
+                        from: Some("Chrome".into())
+                    },
+                ]
+            );
+            // Agents fill only the vault's.
+            let agents = page.agent_logins(cx).unwrap_err();
+            assert!(agents.contains("Touch ID"), "{agents}");
+        });
+        cx.run_until_parked();
+        page.update(cx, |page, cx| {
+            let users: Vec<String> = (page.agent_logins(cx).unwrap().into_iter())
+                .map(|l| l.username)
+                .collect();
+            assert_eq!(users, ["alice"]);
+            // The user picks Chrome's bob.
+            let Some((_, FillChoice::Login(bob))) = page.fill_choices(cx).pop() else {
+                panic!("bob is offered");
+            };
+            assert!(matches!(&bob, LoginSource::Chrome(l) if l.username == "bob"));
+            page.fill_login(bob, cx);
+        });
+        cx.run_until_parked();
+        page.update(cx, |page, cx| {
+            assert_eq!(page.passwords.fill_error, None);
+            assert!(
+                page.agent_secrets(cx).contains(&"chrome-bob".to_owned()),
+                "what filled is masked from agents"
+            );
+        });
+        assert_eq!(
+            chrome.prompts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "Chrome's key was read once, to fill"
+        );
+
+        // Turned off, Chrome's logins are not offered.
+        cx.update(|cx| {
+            let mut prefs = cx.global::<crate::settings::Preferences>().clone();
+            prefs.browser_fill_from_chrome = false;
+            cx.set_global(prefs);
+        });
+        page.update(cx, |page, cx| {
+            assert_eq!(page.fill_choices(cx).len(), 1);
         });
     }
 

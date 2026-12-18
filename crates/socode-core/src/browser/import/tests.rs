@@ -536,3 +536,102 @@ fn the_summary_says_what_was_skipped_and_why() {
         ["Cookies: 10 imported, 5 skipped (3 Google, 2 expired), 1 failed"]
     );
 }
+
+// ---- live (Fill passwords saved in Chrome) ----------------------------
+
+#[test]
+fn sealed_logins_list_without_the_key_and_open_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("Login Data");
+    write_logins(
+        &db,
+        &[
+            LoginRow::default(),
+            LoginRow {
+                origin: "https://blocked.example/",
+                never_save: true,
+                ..Default::default()
+            },
+            LoginRow {
+                origin: "https://basic.example/",
+                scheme: 1,
+                ..Default::default()
+            },
+            LoginRow {
+                origin: "https://bound.example/",
+                encrypted: Some(b"v20sealed".to_vec()),
+                ..Default::default()
+            },
+        ],
+    );
+    let sealed = logins::read_sealed(&db).unwrap();
+    let sites: Vec<&str> = sealed.iter().map(|l| l.origin.as_str()).collect();
+    assert_eq!(sites, ["https://bound.example", "https://example.com"]);
+    let plain = &sealed[1];
+    assert_eq!(plain.username, "me@example.com");
+    assert_eq!(plain.open(&key()).as_deref(), Ok("hunter2"));
+    assert_eq!(
+        plain.open(&SafeStorageKey::derive(b"wrong")),
+        Err(Unopened::Failed)
+    );
+    assert_eq!(sealed[0].open(&key()), Err(Unopened::AppBound));
+    assert!(
+        !format!("{plain:?}").contains("v10"),
+        "Debug hides the value"
+    );
+}
+
+#[test]
+fn every_profile_is_read_and_the_newest_password_wins() {
+    let home = tempfile::tempdir().unwrap();
+    let root = SourceBrowser::Chrome.user_data_dir(home.path());
+    write_local_state(&root, &[("Default", "Me"), ("Profile 1", "Work")]);
+    write_logins(&root.join("Default/Login Data"), &[LoginRow::default()]);
+    write_logins(
+        &root.join("Profile 1/Login Data For Account"),
+        &[
+            LoginRow {
+                password: "newer",
+                modified_ms: 1_800_000_000_000,
+                ..Default::default()
+            },
+            LoginRow {
+                origin: "https://work.example/",
+                username: "me@work.example",
+                ..Default::default()
+            },
+        ],
+    );
+    let (logins, stamp) = live::read_all(SourceBrowser::Chrome, home.path()).unwrap();
+    let found: Vec<(&str, &str)> = logins
+        .iter()
+        .map(|l| (l.origin.as_str(), l.username.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("https://example.com", "me@example.com"),
+            ("https://work.example", "me@work.example"),
+        ]
+    );
+    assert_eq!(logins[0].open(&key()).as_deref(), Ok("newer"));
+
+    let files = live::login_files(SourceBrowser::Chrome, home.path());
+    assert_eq!(files.len(), 2);
+    assert_eq!(live::Stamp::of(&files), stamp, "nothing changed");
+    std::fs::remove_file(root.join("Default/Login Data")).unwrap();
+    write_logins(
+        &root.join("Default/Login Data"),
+        &[LoginRow {
+            origin: "https://new.example/",
+            ..Default::default()
+        }],
+    );
+    assert_ne!(live::Stamp::of(&files), stamp, "a new login changes it");
+
+    let nowhere = tempfile::tempdir().unwrap();
+    assert_eq!(
+        live::read_all(SourceBrowser::Chrome, nowhere.path()).unwrap_err(),
+        ImportError::NotInstalled(SourceBrowser::Chrome)
+    );
+}

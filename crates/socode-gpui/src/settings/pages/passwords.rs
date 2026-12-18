@@ -193,10 +193,7 @@ fn project_stores(projects: &[(String, String)]) -> Vec<(String, String)> {
 
 /// The origin a hand-added login is saved for: the site as typed, `https`
 /// when it names no scheme. An error says what to fix.
-pub(in crate::settings) fn new_login_origin(
-    site: &str,
-    password: &str,
-) -> Result<String, &'static str> {
+pub(crate) fn new_login_origin(site: &str, password: &str) -> Result<String, &'static str> {
     let site = site.trim();
     if site.is_empty() {
         return Err("Enter the site's address.");
@@ -330,6 +327,8 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let offer = self.prefs.browser_offer_passwords;
+        let fill_touch_id = self.prefs.browser_fill_touch_id;
+        let from_chrome = self.prefs.browser_fill_from_chrome;
         let settings = vec![self.row(
             Some("browser-offer-passwords"),
             true,
@@ -342,6 +341,38 @@ impl SettingsView {
                 false,
                 cx,
                 |this, on, cx| this.update(cx, |p| p.browser_offer_passwords = on),
+            )],
+        ), self.row(
+            Some("browser-fill-touch-id"),
+            false,
+            "Use Touch ID when filling passwords",
+            Some("Filling a saved password into a page, yours or an agent's, asks for Touch ID or your Mac's password first, then not again for five minutes.".into()),
+            vec![self.toggle(
+                "browser-fill-touch-id",
+                "Use Touch ID when filling passwords",
+                fill_touch_id,
+                !offer,
+                cx,
+                |this, on, cx| this.update(cx, |p| p.browser_fill_touch_id = on),
+            )],
+        ), self.row(
+            Some("browser-fill-from-chrome"),
+            false,
+            "Fill passwords saved in Chrome",
+            Some("Sign-in fields also offer the logins Google Chrome saved, from all its profiles, read from Chrome as they are now; nothing is imported, and nothing is written to Chrome. The first fill asks the Keychain once for \"Chrome Safe Storage\": choose Always Allow. Agents cannot fill these.".into()),
+            vec![self.toggle(
+                "browser-fill-from-chrome",
+                "Fill passwords saved in Chrome",
+                from_chrome,
+                !offer,
+                cx,
+                |this, on, cx| {
+                    this.update(cx, |p| p.browser_fill_from_chrome = on);
+                    // Chrome's logins are ready by the next sign-in field.
+                    if on {
+                        crate::browser::chrome_passwords::refresh(cx).detach();
+                    }
+                },
             )],
         )];
         let mut page = vec![self.group(None, first, "Passwords", None, None, settings)];
@@ -826,7 +857,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
     ) {
-        let check = vaults::authenticate(&format!("SOCode wants to {reason}"), cx);
+        let check = vaults::authenticate(reason, cx);
         cx.spawn(async move |this, cx| {
             if !check.await {
                 return;

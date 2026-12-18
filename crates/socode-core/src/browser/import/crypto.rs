@@ -29,9 +29,9 @@ impl SafeStorageKey {
         SafeStorageKey(key)
     }
 
-    /// Encrypts `plain` the way Chromium does, for test fixtures.
-    #[cfg(test)]
-    pub(crate) fn encrypt_v10(&self, plain: &[u8]) -> Vec<u8> {
+    /// Encrypts `plain` the way Chromium does (test fixtures, here and in
+    /// the app).
+    pub fn encrypt_v10(&self, plain: &[u8]) -> Vec<u8> {
         use aes::cipher::BlockEncryptMut;
         let encryptor = cbc::Encryptor::<aes::Aes128>::new(&self.0.into(), &IV.into());
         let mut out = b"v10".to_vec();

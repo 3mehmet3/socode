@@ -9,6 +9,7 @@ mod management;
 mod model;
 mod notification_preferences;
 mod pages;
+pub(crate) use pages::new_login_origin;
 pub(crate) mod palettes;
 mod preferences;
 mod skill_document;

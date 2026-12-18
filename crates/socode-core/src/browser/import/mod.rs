@@ -12,6 +12,8 @@
 //!   per browser per import.
 //! - [`cookies`]: the `Cookies` database, and the cookies never imported.
 //! - [`logins`]: the `Login Data` databases.
+//! - [`live`]: a browser's passwords read in place, to fill without
+//!   importing them.
 //! - [`merge`]: what a second import keeps.
 //!
 //! The browser may be running and hold its databases: each file is copied,
@@ -21,6 +23,7 @@ pub mod cookies;
 pub mod crypto;
 pub mod discovery;
 pub mod keychain;
+pub mod live;
 pub mod logins;
 pub mod merge;
 
@@ -35,7 +38,7 @@ pub use cookies::{CookieRead, ImportedCookie, SameSite, NON_TRANSPLANTABLE_COOKI
 pub use crypto::SafeStorageKey;
 pub use discovery::{discover, InstalledBrowser, SourceProfile};
 pub use keychain::{Keychain, KeychainError, SafeStorage};
-pub use logins::{ImportedLogin, LoginRead};
+pub use logins::{ImportedLogin, LoginRead, SealedLogin, Unopened};
 pub use merge::{merge_cookies, merge_logins, LoginMerge};
 
 /// A browser SOCode imports from.

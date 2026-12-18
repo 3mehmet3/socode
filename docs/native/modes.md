@@ -608,6 +608,26 @@ name saved already is refused, to be edited in the list instead. A login's
 edit (after Touch ID) changes its user name and password; Enter saves it.
 Escape closes either form.
 
+**Fill passwords saved in Chrome** (off by default;
+`browser/chrome_passwords.rs`) adds Google Chrome's logins, from all its
+profiles, to what sign-in fields offer, without importing them. Chrome's
+`Login Data` databases are copied and read off the main thread, and read
+again when their size or time changes (looked at, at most every two
+seconds, when a sign-in field gets the focus;
+`socode_core::browser::import::live`). Site and user name are plain
+there, so listing needs no Keychain; a password stays as Chrome encrypted
+it until the user picks it. Then, after Touch ID ("Use Touch ID when
+filling passwords"), Chrome's "Chrome Safe Storage" key is read from the
+Keychain once per run (macOS asks once; Always Allow keeps it) and the
+password decrypts and fills. The offer under the field is drawn as
+Chrome draws its own (`watch.js`): a card with an arrow at the field, a
+globe, the user name in bold ("No username" when empty) over twelve
+masked dots, and "Chrome" beside the dots of a row from Chrome;
+a user name the vault has for the site shows the vault's login only.
+Nothing is written to Chrome, `v20` (app-bound) values cannot fill, and
+agents' `browser_fill_login` keeps to the vault; a Chrome password that
+filled joins the secrets their answers mask.
+
 #### Signing in as the user
 
 A browser user's email (given in the New Browser User form) reaches that

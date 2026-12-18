@@ -377,6 +377,18 @@ pub(crate) const INDEX: &[(&str, Section, &str, &str)] = &[
         "browser chrome arc brave import cookies passwords logins sign in migrate bring",
     ),
     (
+        "browser-fill-touch-id",
+        Section::Browser,
+        "Use Touch ID when filling passwords",
+        "browser password fill autofill touch id fingerprint screen lock confirm",
+    ),
+    (
+        "browser-fill-from-chrome",
+        Section::Browser,
+        "Fill passwords saved in Chrome",
+        "browser password fill autofill google chrome saved logins keychain safe storage profiles",
+    ),
+    (
         "browser-saved-passwords",
         Section::Browser,
         "Saved passwords",

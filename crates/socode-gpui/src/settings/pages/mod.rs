@@ -31,6 +31,7 @@ pub(super) use integrations::IntegrationsState;
 pub(crate) use keybindings::{command_shortcut, shortcut_label};
 pub(super) use link_routing::LinkDraft;
 pub(super) use passwords::PasswordsState;
+pub(crate) use passwords::new_login_origin;
 
 use super::{Section, SettingsView};
 use gpui::{AnyElement, Context, Window};

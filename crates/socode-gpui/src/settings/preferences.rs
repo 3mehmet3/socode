@@ -146,6 +146,15 @@ pub(crate) struct Preferences {
     /// The browser's password manager: offers to save
     /// sign-ins and suggests saved logins on sign-in forms. On by default.
     pub browser_offer_passwords: bool,
+    /// Filling a saved password into a page ("Fill as", an agent's
+    /// `browser_fill_login`) asks for Touch ID (or the account password)
+    /// first, at most once in five minutes, as Chrome's "Use Touch ID when
+    /// filling passwords". On by default.
+    pub browser_fill_touch_id: bool,
+    /// Sign-in fields also offer the logins saved in Google Chrome, read
+    /// from Chrome when they fill (`browser/chrome_passwords.rs`). Off by
+    /// default: the first fill asks the Keychain for Chrome's key.
+    pub browser_fill_from_chrome: bool,
     /// A video playing with sound opens in Picture in Picture when its tab
     /// is left, and comes back when the tab shows again. On by default.
     pub browser_auto_pip: bool,
@@ -285,6 +294,8 @@ impl Default for Preferences {
             browser_battery_saver: true,
             browser_memory_saver: crate::browser::lifecycle::DEFAULT_DISCARD_MINUTES,
             browser_offer_passwords: true,
+            browser_fill_touch_id: true,
+            browser_fill_from_chrome: false,
             browser_auto_pip: true,
             browser_webkit_sites: Vec::new(),
             browser_webkit_declined: Vec::new(),
@@ -793,6 +804,24 @@ mod decoration_tests {
         let off: Preferences =
             serde_json::from_str(r#"{"browser_offer_passwords":false}"#).unwrap();
         assert!(!off.browser_offer_passwords);
+    }
+
+    #[test]
+    fn filling_a_password_asks_for_touch_id_unless_turned_off() {
+        assert!(Preferences::default().browser_fill_touch_id);
+        let saved: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(saved.browser_fill_touch_id);
+        let off: Preferences = serde_json::from_str(r#"{"browser_fill_touch_id":false}"#).unwrap();
+        assert!(!off.browser_fill_touch_id);
+    }
+
+    #[test]
+    fn chromes_passwords_fill_only_once_turned_on() {
+        assert!(!Preferences::default().browser_fill_from_chrome);
+        let saved: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(!saved.browser_fill_from_chrome);
+        let on: Preferences = serde_json::from_str(r#"{"browser_fill_from_chrome":true}"#).unwrap();
+        assert!(on.browser_fill_from_chrome);
     }
 
     #[test]

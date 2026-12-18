@@ -222,7 +222,9 @@ pub(crate) fn recently_authenticated(cx: &mut App) -> bool {
 }
 
 /// Asks the user to prove it is them (Touch ID, or the login password)
-/// before a password shows or is copied; true once they did. Passes
+/// before a password shows or is copied; true once they did. macOS titles
+/// its dialog "SOCode is trying to <reason>.", so `reason` reads on from
+/// there ("fill in your password on example.com"). Passes
 /// without asking within [`REAUTH_FOR`] of the last check, and where the
 /// system has no such check.
 pub(crate) fn authenticate(reason: &str, cx: &mut App) -> gpui::Task<bool> {
@@ -238,6 +240,22 @@ pub(crate) fn authenticate(reason: &str, cx: &mut App) -> gpui::Task<bool> {
         }
         ok
     })
+}
+
+/// Whether filling a saved password asks for Touch ID first (Settings →
+/// Browser, "Use Touch ID when filling passwords").
+pub(crate) fn fill_asks_owner(cx: &App) -> bool {
+    cx.try_global::<crate::settings::Preferences>()
+        .is_none_or(|p| p.browser_fill_touch_id)
+}
+
+/// Asks for Touch ID before a saved password fills a page of `site`, when
+/// the setting asks for it; true once the fill may go ahead.
+pub(crate) fn authorize_fill(site: &str, cx: &mut App) -> gpui::Task<bool> {
+    if !fill_asks_owner(cx) {
+        return gpui::Task::ready(true);
+    }
+    authenticate(&format!("fill in your password on {site}"), cx)
 }
 
 mod device_owner {

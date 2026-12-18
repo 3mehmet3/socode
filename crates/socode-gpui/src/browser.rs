@@ -53,6 +53,8 @@ pub(crate) use capture::{CaptureTo, Captured};
 pub(crate) use site_controls::{ClearSiteData, SiteAsk};
 pub(crate) mod lifecycle;
 pub(crate) use grab::ToggleGrab;
+/// Filling the logins Google Chrome saved.
+pub(crate) mod chrome_passwords;
 pub(crate) mod history;
 pub(crate) mod history_view;
 pub(crate) mod import;
@@ -234,6 +236,7 @@ impl Engine {
                 .detach();
                 // Saved passwords unlock once per run, now.
                 passwords::warm(cx);
+                chrome_passwords::warm(cx);
                 EngineState::Ready
             }
             Err(e) => {

@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::browser::{CdpClient, CdpError, Subscription};
@@ -197,14 +197,26 @@ return api ? api.fill(u, p, null, this) : {ok: false, why: 'not ready'}; }";
 const OFFER_IN_CONTEXT: &str = "function (f, labels) { var api = globalThis.__socodePasswords; \
 return api && api.offer ? api.offer(f, labels) : false; }";
 
-/// Shows SOCode's offer to fill under `field` of the document `context`:
-/// a row per label (none takes it away), drawn where the page cannot read
-/// it; a click on a row comes back as [`Signal::Pick`]. Whether it shows.
+/// A row of the offer under a field.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum OfferRow {
+    /// A saved login: its user name ("No username" when empty) over a
+    /// masked password, and where it is kept ("Chrome") when not SOCode's.
+    Login { user: String, from: Option<String> },
+    /// One line of text ("Fill as <email>").
+    Text { text: String },
+}
+
+/// Shows SOCode's offer to fill under `field` of the document `context`,
+/// as Chrome shows its own: a row per label (none takes it away), drawn
+/// where the page cannot read it; a click on a row comes back as
+/// [`Signal::Pick`]. Whether it shows.
 pub async fn offer(
     cdp: &CdpClient,
     context: i64,
     field: &str,
-    labels: &[String],
+    labels: &[OfferRow],
 ) -> Result<bool, String> {
     let answer = cdp
         .call(
